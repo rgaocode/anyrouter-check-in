@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
@@ -149,10 +150,12 @@ _OPEN_EMAIL_FORM_JS = """() => {
 }"""
 
 
-@dataclass(frozen=True)
+@dataclass
 class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
+	context: Any | None = None  # type: ignore[name-defined]  # BrowserContext, kept open for browser-internal check-in
+	page: Any | None = None  # type: ignore[name-defined]  # Page, kept open for browser-internal check-in
 
 
 @dataclass(frozen=True)
@@ -222,17 +225,30 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 		launch_kwargs['human_preset'] = 'careful'
 
 	proxy = get_playwright_proxy(use_proxy=use_proxy, bypass=proxy_bypass)
+	extra_args: list[str] = []
+	if not proxy:
+		if use_proxy:
+			print('[WARN] Provider requires proxy but CHECKIN_PROXY_URL is not set')
+		else:
+			# 显式直连：通过 Chromium 原生参数绕过系统级代理（Windows Internet Settings / HTTP_PROXY env），
+			# 避免继承不可达代理导致 ERR_PROXY_CONNECTION_FAILED。
+			extra_args = ['--proxy-server=direct://', '--proxy-bypass-list=*']
 	if proxy:
 		launch_kwargs['proxy'] = proxy
-		if is_debug_enabled():
-			msg = f'[INFO] Browser proxy enabled: {proxy["server"]}'
-			if proxy.get('bypass'):
-				msg += f' (bypass: {proxy["bypass"]})'
-			print(msg)
-		else:
-			print('[INFO] Browser proxy enabled')
-	elif use_proxy:
-		print('[WARN] Provider requires proxy but CHECKIN_PROXY_URL is not set')
+		if proxy.get('server') != 'direct://':
+			if is_debug_enabled():
+				msg = f'[INFO] Browser proxy enabled: {proxy["server"]}'
+				if proxy.get('bypass'):
+					msg += f' (bypass: {proxy["bypass"]})'
+				print(msg)
+			else:
+				print('[INFO] Browser proxy enabled')
+	elif extra_args:
+		print('[INFO] Browser forced to direct connection (bypassing system proxy)')
+
+	if extra_args:
+		existing_args = launch_kwargs.get('args') or []
+		launch_kwargs['args'] = list(existing_args) + extra_args
 
 	if settings.persist_profile:
 		from cloakbrowser import launch_persistent_context_async
@@ -1099,3 +1115,136 @@ async def login_with_github_oauth(
 
 	print(f'[SUCCESS] {account_name or "account"}: GitHub OAuth login completed')
 	return active_page
+
+
+_BROWSER_FETCH_USER_INFO_JS = """async ({url, apiUserHeader, apiUserValue, withCredentials}) => {
+	const headers = {'Accept': 'application/json, text/plain, */*'};
+	if (apiUserHeader && apiUserValue) {
+		headers[apiUserHeader] = String(apiUserValue);
+	}
+	const resp = await fetch(url, {method: 'GET', credentials: withCredentials ? 'include' : 'omit', headers});
+	const ct = resp.headers.get('content-type') || '';
+	const text = await resp.text();
+	return {status: resp.status, contentType: ct, body: text.slice(0, 4000)};
+}"""
+
+
+_BROWSER_FETCH_SIGN_IN_JS = """async ({url, apiUserHeader, apiUserValue, withCredentials}) => {
+	const headers = {
+		'Accept': 'application/json, text/plain, */*',
+		'Content-Type': 'application/json',
+		'X-Requested-With': 'XMLHttpRequest',
+	};
+	if (apiUserHeader && apiUserValue) {
+		headers[apiUserHeader] = String(apiUserValue);
+	}
+	const resp = await fetch(url, {method: 'POST', credentials: withCredentials ? 'include' : 'omit', headers, body: '{}'});
+	const ct = resp.headers.get('content-type') || '';
+	const text = await resp.text();
+	return {status: resp.status, contentType: ct, body: text.slice(0, 4000)};
+}"""
+
+
+async def fetch_user_info_in_browser(
+	page: Page,
+	domain: str,
+	user_info_path: str,
+	api_user_header: str,
+	api_user_value: str | int | None,
+) -> dict | None:
+	"""在已登录的浏览器页面内 fetch 用户信息接口，绕过 WAF 的客户端 TLS/HTTP 指纹校验。
+
+	返回结构与 get_user_info 一致：{'success': True, 'quota': ..., 'used_quota': ..., 'display': ...}
+	失败时返回 {'success': False, 'error': ...}。
+	"""
+	url = f'{domain.rstrip("/")}{user_info_path}'
+	try:
+		result = await page.evaluate(
+			_BROWSER_FETCH_USER_INFO_JS,
+			{
+				'url': url,
+				'apiUserHeader': api_user_header,
+				'apiUserValue': api_user_value,
+				'withCredentials': True,
+			},
+		)
+	except Exception as exc:
+		return {'success': False, 'error': f'Browser fetch /api/user/self failed: {str(exc)[:120]}'}
+
+	if 'application/json' not in (result.get('contentType') or '').lower():
+		return {
+			'success': False,
+			'error': f'Browser fetch returned non-JSON (status={result.get("status")}, ct={result.get("contentType")}, body[:80]={str(result.get("body",""))[:80]})',
+		}
+
+	try:
+		data = json.loads(result['body'])
+	except Exception as exc:
+		return {'success': False, 'error': f'Browser fetch JSON parse failed: {str(exc)[:80]}'}
+
+	if not data.get('success'):
+		return {'success': False, 'error': f'API returned failure: {data.get("message", data.get("msg", "unknown"))}'}
+
+	user_data = data.get('data') or {}
+	quota = round(user_data.get('quota', 0) / 500000, 2)
+	used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
+	return {
+		'success': True,
+		'quota': quota,
+		'used_quota': used_quota,
+		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+	}
+
+
+async def check_in_in_browser(
+	page: Page,
+	domain: str,
+	sign_in_path: str | None,
+	api_user_header: str,
+	api_user_value: str | int | None,
+) -> bool:
+	"""在已登录的浏览器页面内调用签到接口，绕过 WAF 客户端指纹校验。
+
+	- sign_in_path 为空时视为自动签到（agentrouter），直接返回 True。
+	- 返回是否成功（含已签到）。
+	"""
+	if not sign_in_path:
+		return True
+
+	url = f'{domain.rstrip("/")}{sign_in_path}'
+	try:
+		result = await page.evaluate(
+			_BROWSER_FETCH_SIGN_IN_JS,
+			{
+				'url': url,
+				'apiUserHeader': api_user_header,
+				'apiUserValue': api_user_value,
+				'withCredentials': True,
+			},
+		)
+	except Exception as exc:
+		print(f'[FAILED] Browser sign_in fetch error: {str(exc)[:120]}')
+		return False
+
+	body = result.get('body', '')
+	# 已签到关键词
+	already_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
+	if any(k in body.lower() for k in already_keywords):
+		print('[SUCCESS] Already checked in today')
+		return True
+
+	if 'application/json' in (result.get('contentType') or '').lower():
+		try:
+			data = json.loads(body)
+		except Exception:
+			data = {}
+		if data.get('ret') == 1 or data.get('code') == 0 or data.get('success'):
+			return True
+		error_msg = data.get('msg', data.get('message', body[:120]))
+		print(f'[FAILED] Sign-in API returned: {error_msg}')
+		return False
+
+	if result.get('status') == 200 and 'success' in body.lower():
+		return True
+	print(f'[FAILED] Sign-in returned non-JSON: status={result.get("status")}, body[:120]={body[:120]}')
+	return False

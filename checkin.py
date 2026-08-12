@@ -21,6 +21,8 @@ from dotenv import load_dotenv
 
 from utils.browser import (
 	BrowserLoginResult,
+	check_in_in_browser,
+	fetch_user_info_in_browser,
 	has_session_cookie,
 	inject_github_cookies,
 	is_logged_in,
@@ -147,8 +149,14 @@ async def login_with_credentials(
 	provider_name: str,
 	email: str,
 	password: str,
+	*,
+	keep_browser_open: bool = False,
 ) -> BrowserLoginResult | None:
-	"""使用邮箱密码通过浏览器登录，返回 cookies 与拦截到的 api user id。"""
+	"""使用邮箱密码通过浏览器登录，返回 cookies 与拦截到的 api user id。
+
+	``keep_browser_open=True`` 时不关闭 context/page，让调用方在浏览器内继续
+	完成签到与查询（用于绕过 WAF 对外部 HTTP 客户端的指纹拦截）。
+	"""
 	print(f'[PROCESSING] {account_name}: Logging in with email/password...')
 
 	login_url = f'{provider_config.domain}{provider_config.login_path}'
@@ -225,6 +233,8 @@ async def login_with_credentials(
 		if is_debug_enabled() and api_user:
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
+		if keep_browser_open:
+			return BrowserLoginResult(cookies=all_cookies, api_user=api_user, context=context, page=page)
 		await context.close()
 		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
 
@@ -382,6 +392,65 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
+async def check_in_via_browser(
+	account_name: str,
+	provider_config,
+	api_user: str | None,
+	page,
+) -> tuple[bool, dict | None, dict | None]:
+	"""在已登录的浏览器页面内完成签到和余额查询。
+
+	用于绕过某些 WAF（如阿里云）对外部 HTTP 客户端的 TLS/HTTP 指纹拦截——
+	通过浏览器内部的 fetch 调用 API，浏览器流量会被放行。
+
+	返回与 ``run_check_in_requests`` 一致：(success, user_info_before, user_info_after)。
+	"""
+	api_user_header = provider_config.api_user_key
+	api_user_value = api_user or provider_config.api_user_key and None
+
+	# 签到前查询余额
+	user_info_before = await fetch_user_info_in_browser(
+		page,
+		provider_config.domain,
+		provider_config.user_info_path,
+		api_user_header,
+		api_user,
+	)
+	if user_info_before and user_info_before.get('success'):
+		print(user_info_before['display'])
+	elif user_info_before:
+		print(user_info_before.get('error', 'Unknown error'))
+
+	success = await check_in_in_browser(
+		page,
+		provider_config.domain,
+		provider_config.sign_in_path,
+		api_user_header,
+		api_user,
+	)
+
+	# 签到后查询余额
+	user_info_after = await fetch_user_info_in_browser(
+		page,
+		provider_config.domain,
+		provider_config.user_info_path,
+		api_user_header,
+		api_user,
+	)
+	if user_info_after and user_info_after.get('success'):
+		print(user_info_after['display'])
+	elif user_info_after:
+		print(user_info_after.get('error', 'Unknown error'))
+
+	if not success:
+		return False, user_info_before, user_info_after
+
+	if not provider_config.needs_manual_check_in():
+		print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
+
+	return True, user_info_before, user_info_after
+
+
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	"""执行签到请求"""
 	print(f'[NETWORK] {account_name}: Executing check-in')
@@ -480,11 +549,28 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			account.provider,
 			account.email,
 			account.password,
+			keep_browser_open=True,
 		)
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
 			auth_method = 'email/password'
+			print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
+			print(f'[INFO] {account_name}: Check-in via browser (bypassing WAF client fingerprint check)')
+			try:
+				result = await check_in_via_browser(
+					account_name,
+					provider_config,
+					resolved_api_user,
+					login_result.page,
+				)
+			finally:
+				if login_result.context is not None:
+					try:
+						await login_result.context.close()
+					except Exception:  # nosec B110
+						pass
+			return result
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
 			return False, None, None

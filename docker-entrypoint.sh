@@ -1,0 +1,96 @@
+#!/bin/bash
+# ============================================================================
+# AnyRouter Check-In — Docker Entrypoint
+# ============================================================================
+# 以定时循环方式运行签到脚本。默认每 6 小时执行一轮。
+# 环境变量 CHECKIN_INTERVAL 控制间隔（单位：小时）。
+# 传递 once 参数执行单轮后退出（docker compose run checkin once）。
+# ============================================================================
+
+set -euo pipefail
+
+# ── 配置 ──────────────────────────────────────────────────────────────
+INTERVAL_HOURS="${CHECKIN_INTERVAL:-6}"
+DATA_DIR="/app/checkin_data"
+BALANCE_FILE="balance_hash.txt"
+BALANCE_PATH="${DATA_DIR}/${BALANCE_FILE}"
+
+# ── 日志 ──────────────────────────────────────────────────────────────
+log_info()  { echo "[INFO]  $(date '+%Y-%m-%d %T') $*"; }
+log_warn()  { echo "[WARN]  $(date '+%Y-%m-%d %T') $*"; }
+log_error() { echo "[ERROR] $(date '+%Y-%m-%d %T') $*"; }
+
+# ── 数据目录初始化 ───────────────────────────────────────────────────
+init_data_dir() {
+    if [ ! -d "$DATA_DIR" ]; then
+        mkdir -p "$DATA_DIR"
+        log_info "Created data directory: $DATA_DIR"
+    fi
+    # 将 balance_hash.txt 链接到持久化卷
+    if [ ! -L "/app/${BALANCE_FILE}" ]; then
+        mv -f "/app/${BALANCE_FILE}" "${BALANCE_PATH}" 2>/dev/null || true
+        ln -sf "${BALANCE_PATH}" "/app/${BALANCE_FILE}"
+        log_info "Balance hash file linked to volume"
+    fi
+}
+
+# ── 环境检查 ──────────────────────────────────────────────────────────
+check_env() {
+    if [ -z "${ANYROUTER_ACCOUNTS:-}" ]; then
+        log_error "ANYROUTER_ACCOUNTS is not set! Check your .env file."
+        return 1
+    fi
+    local config_len
+    config_len=$(echo "$ANYROUTER_ACCOUNTS" | wc -c)
+    log_info "ANYROUTER_ACCOUNTS: configured (${config_len} chars)"
+}
+
+# ── 执行一轮签到 ──────────────────────────────────────────────────────
+run_checkin() {
+    local rc=0
+    log_info ""
+    log_info "=========================================="
+    log_info "Check-in round starting..."
+    log_info "=========================================="
+
+    cd /app
+    python checkin.py "$@" || rc=$?
+
+    if [ $rc -ne 0 ]; then
+        log_warn "Check-in completed with exit code $rc"
+    else
+        log_info "Check-in completed successfully"
+    fi
+    return $rc
+}
+
+# ── 主循环 ────────────────────────────────────────────────────────────
+main_loop() {
+    log_info "Docker container started"
+    log_info "Data directory: $DATA_DIR"
+    log_info "Check-in interval: ${INTERVAL_HOURS}h (set CHECKIN_INTERVAL to change)"
+    log_info ""
+
+    init_data_dir
+
+    while true; do
+        run_checkin || true
+
+        local sleep_seconds=$((INTERVAL_HOURS * 3600))
+        log_info "Next round in ${INTERVAL_HOURS}h (sleeping ${sleep_seconds}s)"
+        echo ""
+        sleep "$sleep_seconds"
+    done
+}
+
+# ── 入口 ──────────────────────────────────────────────────────────────
+check_env || exit $?
+
+if [ "${1:-}" = "once" ]; then
+    log_info "Single-run mode"
+    run_checkin
+    exit $?
+fi
+
+init_data_dir
+main_loop

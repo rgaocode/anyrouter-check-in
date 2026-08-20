@@ -351,6 +351,71 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 4. 网站是否更改了签到接口
 5. 查看 Actions 运行日志获取详细错误信息
 
+## Docker 部署
+
+项目支持 Docker 化部署，适合跑在自建服务器 / NAS / 云主机上（无需 GitHub Actions）。
+
+### 项目文件
+
+| 文件 | 说明 |
+|------|------|
+| `Dockerfile` | 镜像构建（Python 3.11 + CloakBrowser 无头浏览器） |
+| `docker-compose.yml` | 一键编排，内置定时循环（默认每 6 小时） |
+| `docker-entrypoint.sh` | 容器入口：初始化持久卷 + 定时签到循环 |
+| `.env.docker.example` | Docker 环境变量模板 |
+| `deploy.sh` | 一键部署到远程服务器（SSH + rsync/tar） |
+
+### 快速开始（本机 Docker）
+
+```bash
+# 1. 准备环境变量
+cp .env.docker.example .env
+# 编辑 .env，填入 ANYROUTER_ACCOUNTS 等配置
+
+# 2. 构建并启动
+docker compose up -d --build
+
+# 3. 查看日志
+docker compose logs -f
+
+# 4. 手动立即执行一轮（测试用）
+docker compose run --rm checkin once
+
+# 5. 停止
+docker compose down
+```
+
+- 容器启动后自动每 6 小时执行一轮签到（可用环境变量 `CHECKIN_INTERVAL` 调整，单位小时）
+- 余额 hash、浏览器配置、登录截图均通过命名卷持久化，容器重建不丢失
+- 账号配置通过 `.env` 文件的 `ANYROUTER_ACCOUNTS` 传入，与 GitHub Actions 方式一致
+
+### 部署到远程服务器
+
+`deploy.sh` 内置了远程部署流程（已配置 SSH 免密登录）：
+
+```bash
+# 完整部署（同步代码 + 构建 + 启动）
+./deploy.sh
+
+# 仅同步代码（适合改代码后快速更新）
+./deploy.sh --files
+
+# 查看容器日志
+./deploy.sh --logs
+
+# 重启容器
+./deploy.sh --restart
+```
+
+> 默认目标为 `192.168.16.31`，部署目录 `/home/rgao/docker/anyrouter-check-in`；SSH 登录用户由本机 `~/.ssh/config` 决定（已配置免密）。如需修改，编辑 `deploy.sh` 顶部的 `REMOTE_HOST` / `REMOTE_DIR`。
+
+### Docker 注意事项
+
+- 首次构建需联网下载 CloakBrowser 的 Chromium 二进制（约 100MB+），构建较慢属正常
+- 容器内以非 root 用户运行；CloakBrowser 自带 `--no-sandbox`，无需额外配置
+- 若需使用代理（gost/mihomo），在 `.env` 设置 `CHECKIN_PROXY_URL`，或取消 `docker-compose.yml` 中 `network_mode: host` 的注释
+- 单轮执行模式：`docker compose run --rm checkin once` 适合手动测试
+
 ## 本地开发环境设置
 
 如果你需要在本地测试或开发，请按照以下步骤设置：

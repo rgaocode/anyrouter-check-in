@@ -1,0 +1,42 @@
+# ============================================================================
+# Docker 构建上下文忽略规则
+# ============================================================================
+
+# 版本管理
+.git/
+.gitignore
+.gitattributes
+
+# 本地 Python 环境
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 测试与覆盖率
+tests/
+htmlcov/
+.coverage
+coverage/
+
+# 截图产物（构建时不包含）
+checkin_screenshots/
+
+# 开发工具配置
+.idea/
+.vscode/
+.atomcode/
+.inscode/
+
+# 本地运行状态文件
+balance_hash.txt
+
+# 不包含本 Docker 部署相关（含 .env 配置）
+.env
+.env.*.local
+*.log

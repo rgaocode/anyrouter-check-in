@@ -1,0 +1,47 @@
+# ============================================================================
+# AnyRouter Check-In Docker Compose
+# ============================================================================
+# 用法:
+#   1. cp .env.docker.example .env  并填入你的账号配置
+#   2. docker compose up -d --build
+#   3. docker compose logs -f        查看日志
+#
+# 如需自定义签到间隔（默认 6h），在 .env 中设置 CHECKIN_INTERVAL=1 等
+# ============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "3"
+
+services:
+  checkin:
+    build: .
+    image: anyrouter-checkin:latest
+    container_name: anyrouter-checkin
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      CHECKIN_HEADLESS: "true"
+      # 持久化路径与卷挂载对齐
+      CHECKIN_BROWSER_PROFILE_DIR: /app/browser_profiles
+      CHECKIN_SCREENSHOT_DIR: /app/checkin_screenshots
+    volumes:
+      # 持久化余额 hash、浏览器配置、截图等
+      - checkin_data:/app/checkin_data
+      - browser_profiles:/app/browser_profiles
+      - checkin_screenshots:/app/checkin_screenshots
+    logging: *default-logging
+    # 若需要使用本机代理 (gost/mihomo) 可取消注释 network_mode:
+    # network_mode: host
+
+volumes:
+  checkin_data:
+    driver: local
+  browser_profiles:
+    driver: local
+  checkin_screenshots:
+    driver: local

@@ -26,13 +26,10 @@ services:
     environment:
       TZ: Asia/Shanghai
       CHECKIN_HEADLESS: "true"
-      # 持久化路径与卷挂载对齐
-      CHECKIN_BROWSER_PROFILE_DIR: /app/browser_profiles
       CHECKIN_SCREENSHOT_DIR: /app/checkin_screenshots
     volumes:
-      # 持久化余额 hash、浏览器配置、截图等
+      # 持久化余额 hash、截图等（账密登录不复用浏览器会话，无需 profile 卷）
       - checkin_data:/app/checkin_data
-      - browser_profiles:/app/browser_profiles
       - checkin_screenshots:/app/checkin_screenshots
     logging: *default-logging
     # 若需要使用本机代理 (gost/mihomo) 可取消注释 network_mode:
@@ -40,8 +37,6 @@ services:
 
 volumes:
   checkin_data:
-    driver: local
-  browser_profiles:
     driver: local
   checkin_screenshots:
     driver: local

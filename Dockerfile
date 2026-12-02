@@ -69,7 +69,7 @@ COPY . .
 RUN groupadd -r appuser \
     && useradd -r -g appuser -d /app -s /bin/sh -c "App User" appuser \
     && chmod +x /app/docker-entrypoint.sh \
-    && mkdir -p /app/checkin_data /app/browser_profiles /app/checkin_screenshots \
+    && mkdir -p /app/checkin_data /app/checkin_screenshots \
     && chown -R appuser:appuser /app
 
 USER appuser

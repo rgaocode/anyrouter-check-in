@@ -1007,6 +1007,46 @@ async def inject_github_cookies(context: BrowserContext, github_cookies: dict[st
 	await context.add_cookies(cookie_list)
 	print(f'[INFO] Injected {len(cookie_list)} GitHub session cookie(s)')
 
+async def inject_domain_cookies(context: BrowserContext, cookies: dict[str, str], domain: str) -> int:
+	"""把已有站点的 cookies 注入浏览器上下文，返回实际注入的数量。
+
+	使用 ``url`` 而不是 ``domain``，这样 ``__Host-`` 前缀等 host-only cookie 才会被接受。
+	注入后由浏览器携带这些 cookie 访问站点，服务端下发的刷新值可在签到后读回并落盘。
+	"""
+	origin = domain.rstrip('/')
+	if not origin.startswith(('http://', 'https://')):
+		origin = f'https://{origin}'
+	origin = f'{origin}/'
+
+	http_only_names = {'session'}
+	cookie_list: list[dict] = []
+	for name, value in (cookies or {}).items():
+		if not name or value is None or value == '':
+			continue
+		cookie_name = str(name)
+		cookie_list.append(
+			{
+				'name': cookie_name,
+				'value': str(value),
+				'url': origin,
+				'httpOnly': cookie_name in http_only_names,
+				'secure': origin.startswith('https://'),
+				'sameSite': 'Lax',
+			}
+		)
+
+	if not cookie_list:
+		return 0
+
+	try:
+		await context.add_cookies(cookie_list)  # type: ignore[arg-type]  # dict 字面量等价于 SetCookieParam
+	except Exception as e:
+		print(f'[WARN] Failed to inject cookies for {origin}: {str(e)[:100]}')
+		return 0
+
+	print(f'[INFO] Injected {len(cookie_list)} site cookie(s) for {origin}')
+	return len(cookie_list)
+
 
 async def login_with_github_oauth(
 	page: Page,

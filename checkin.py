@@ -23,9 +23,8 @@ from utils.browser import (
 	BrowserLoginResult,
 	check_in_in_browser,
 	fetch_user_info_in_browser,
-	has_session_cookie,
+	inject_domain_cookies,
 	inject_github_cookies,
-	is_logged_in,
 	launch_login_context,
 	load_browser_login_settings,
 	login_with_email_form,
@@ -38,6 +37,9 @@ from utils.browser import (
 	wait_for_waf_ready,
 )
 from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.cookie_store import build_account_key, resolve_cookies, update_cookies
+from utils.cookie_store import load_state as load_cookie_state
+from utils.cookie_store import save_state as save_cookie_state
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
@@ -154,6 +156,7 @@ async def login_with_credentials(
 ) -> BrowserLoginResult | None:
 	"""使用邮箱密码通过浏览器登录，返回 cookies 与拦截到的 api user id。
 
+	每轮定时任务都强制执行完整的账密表单登录，不复用历史会话。
 	``keep_browser_open=True`` 时不关闭 context/page，让调用方在浏览器内继续
 	完成签到与查询（用于绕过 WAF 对外部 HTTP 客户端的指纹拦截）。
 	"""
@@ -196,20 +199,15 @@ async def login_with_credentials(
 			account_name=account_name,
 		)
 
-		if not await is_logged_in(page):
-			if await has_session_cookie(page):
-				print(f'[WARN] {account_name}: Stale session cookie on login page, forcing email login')
-			await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
-			await login_with_email_form(
-				page,
-				email,
-				password,
-				timeout_ms,
-				provider=provider_name,
-				account_name=account_name,
-			)
-		else:
-			print(f'[INFO] {account_name}: Browser profile already logged in')
+		await save_login_screenshot(page, provider_name, account_name, 'before-email-login')
+		await login_with_email_form(
+			page,
+			email,
+			password,
+			timeout_ms,
+			provider=provider_name,
+			account_name=account_name,
+		)
 
 		console_url = f'{provider_config.domain}/console'
 		user_profile = await verify_browser_login(page, console_url, timeout_ms)
@@ -299,22 +297,19 @@ async def login_with_github(
 			account_name=account_name,
 		)
 
-		if not await is_logged_in(page):
-			await save_login_screenshot(page, provider_name, account_name, 'before-github-login')
-			# Extract domain for OAuth redirect detection
-			from urllib.parse import urlparse
+		await save_login_screenshot(page, provider_name, account_name, 'before-github-login')
+		# Extract domain for OAuth redirect detection
+		from urllib.parse import urlparse
 
-			expected_domain = urlparse(provider_config.domain).netloc
-			page = await login_with_github_oauth(
-				page,
-				github_cookies,
-				timeout_ms,
-				provider=provider_name,
-				account_name=account_name,
-				expected_domain=expected_domain,
-			)
-		else:
-			print(f'[INFO] {account_name}: Browser profile already logged in')
+		expected_domain = urlparse(provider_config.domain).netloc
+		page = await login_with_github_oauth(
+			page,
+			github_cookies,
+			timeout_ms,
+			provider=provider_name,
+			account_name=account_name,
+			expected_domain=expected_domain,
+		)
 
 		console_url = f'{provider_config.domain}/console'
 		user_profile = await verify_browser_login(page, console_url, timeout_ms)
@@ -524,6 +519,123 @@ def format_check_in_notification(detail: dict) -> str:
 	return '\n'.join(lines)
 
 
+async def _check_in_with_password(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+) -> tuple[bool, dict | None, dict | None]:
+	"""账密认证：每轮强制执行完整的邮箱密码表单登录，再在浏览器内完成签到。"""
+	print(f'[AUTH] {account_name}: Using auth method -> email/password')
+	print(f'[INFO] {account_name}: Attempting email/password login...')
+	assert account.email is not None and account.password is not None
+	login_result = await login_with_credentials(
+		account_name,
+		provider_config,
+		account.provider,
+		account.email,
+		account.password,
+		keep_browser_open=True,
+	)
+	if not login_result:
+		print(f'[FAILED] {account_name}: Email/password login failed')
+		return False, None, None
+
+	print(f'[INFO] {account_name}: Check-in via browser (bypassing WAF client fingerprint check)')
+	try:
+		return await check_in_via_browser(
+			account_name,
+			provider_config,
+			login_result.api_user,
+			login_result.page,
+		)
+	finally:
+		if login_result.context is not None:
+			try:
+				await login_result.context.close()
+			except Exception:  # nosec B110
+				pass
+
+
+async def _check_in_with_cookie(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+) -> tuple[bool, dict | None, dict | None]:
+	"""cookie 认证：注入已有 session cookies 到浏览器，在浏览器内签到并回写刷新后的 cookies。
+
+	走浏览器而不是裸 httpx 的原因：
+	- 站点若存在 WAF，浏览器流量天然被放行，无需预先判断有没有 WAF；
+	- 会话滑动过期时服务端下发的刷新 cookie 只有浏览器能拿到，读回落盘后下一轮可继续复用。
+	"""
+	seed_cookies = parse_cookies(account.cookies)
+	if not seed_cookies:
+		print(f'[FAILED] {account_name}: cookies 为空或格式无法解析')
+		return False, None, None
+	if not account.api_user:
+		print(f'[FAILED] {account_name}: cookie 认证必须配置 api_user')
+		return False, None, None
+
+	account_key = build_account_key(account.provider, account_name)
+	state = load_cookie_state()
+	cookies, cookie_source = resolve_cookies(account_key, seed_cookies, state)
+	source_text = {'cache': '本地缓存', 'seed-changed': '配置已更新，忽略缓存', 'seed': '配置'}.get(
+		cookie_source, cookie_source
+	)
+	print(f'[AUTH] {account_name}: Using auth method -> session cookies ({source_text}, {len(cookies)} cookie(s))')
+
+	settings = load_browser_login_settings(account_name, account.provider, persist_profile=False)
+	timeout_ms = settings.wait_timeout_ms
+	try:
+		context = await launch_login_context(settings, use_proxy=provider_config.use_proxy)
+	except Exception as e:
+		print(f'[FAILED] {account_name}: Browser launch failed: {e}')
+		return False, None, None
+
+	page = None
+	try:
+		page = await context.new_page()
+		await prepare_browser_page(page)
+
+		injected = await inject_domain_cookies(context, cookies, provider_config.domain)
+		if not injected:
+			print(f'[FAILED] {account_name}: 没有可注入的 cookie')
+			return False, None, None
+
+		console_url = f'{provider_config.domain}/console'
+		user_profile = await verify_browser_login(page, console_url, timeout_ms)
+		if not user_profile:
+			await save_login_screenshot(page, account.provider, account_name, 'cookie-invalid')
+			print(f'[FAILED] {account_name}: cookies 已失效，请重新登录站点获取 cookies 并更新配置')
+			return False, None, {
+				'success': False,
+				'error': 'cookies 已失效，请重新登录站点获取 cookies 并更新 ANYROUTER_ACCOUNTS',
+			}
+
+		api_user = account.api_user
+		if not api_user and user_profile.get('id') is not None:
+			api_user = str(user_profile['id'])
+
+		print(f'[INFO] {account_name}: Check-in via browser (cookie session)')
+		result = await check_in_via_browser(account_name, provider_config, api_user, page)
+
+		refreshed = await context.cookies()
+		latest_cookies = {c.get('name'): c.get('value') for c in refreshed if c.get('name') and c.get('value')}
+		if update_cookies(account_key, seed_cookies, latest_cookies, state) and save_cookie_state(state):
+			print(f'[INFO] {account_name}: cookies 已回写 {len(latest_cookies)} 个，下轮优先复用')
+		return result
+
+	except Exception as e:
+		print(f'[FAILED] {account_name}: cookie 认证执行异常: {e}')
+		if page is not None:
+			await save_login_screenshot(page, account.provider, account_name, 'cookie-checkin-error')
+		return False, None, None
+	finally:
+		try:
+			await context.close()
+		except Exception:  # nosec B110
+			pass
+
+
 async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
@@ -536,86 +648,17 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先，其次 GitHub OAuth，最后 session cookies
-	all_cookies = None
-	resolved_api_user: str | None = None
-	auth_method = None
-	if account.has_login_credentials():
-		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
-		assert account.email is not None and account.password is not None
-		login_result = await login_with_credentials(
-			account_name,
-			provider_config,
-			account.provider,
-			account.email,
-			account.password,
-			keep_browser_open=True,
-		)
-		if login_result:
-			all_cookies = login_result.cookies
-			resolved_api_user = login_result.api_user
-			auth_method = 'email/password'
-			print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
-			print(f'[INFO] {account_name}: Check-in via browser (bypassing WAF client fingerprint check)')
-			try:
-				result = await check_in_via_browser(
-					account_name,
-					provider_config,
-					resolved_api_user,
-					login_result.page,
-				)
-			finally:
-				if login_result.context is not None:
-					try:
-						await login_result.context.close()
-					except Exception:  # nosec B110
-						pass
-			return result
-		else:
-			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
-			return False, None, None
-	elif account.has_github_credentials():
-		print(f'[INFO] {account_name}: Attempting GitHub OAuth login...')
-		assert account.github_cookies is not None
-		# Parse github_cookies if it's a string
-		gh_cookies = parse_cookies(account.github_cookies) if isinstance(account.github_cookies, str) else account.github_cookies
-		if not gh_cookies:
-			print(f'[FAILED] {account_name}: Invalid github_cookies format')
-			return False, None, None
-		login_result = await login_with_github(
-			account_name,
-			provider_config,
-			account.provider,
-			gh_cookies,
-		)
-		if login_result:
-			all_cookies = login_result.cookies
-			resolved_api_user = login_result.api_user
-			auth_method = 'github_oauth'
-		else:
-			print(f'[FAILED] {account_name}: GitHub OAuth login failed')
-			return False, None, None
-	else:
-		user_cookies = parse_cookies(account.cookies)
-		if not user_cookies:
-			print(f'[FAILED] {account_name}: Invalid configuration format')
-			return False, None, None
-		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
-		auth_method = 'session cookies'
+	auth_method = account.resolve_auth_method()
+	if auth_method == 'cookie':
+		return await _check_in_with_cookie(account, account_name, provider_config)
+	if auth_method == 'password':
+		return await _check_in_with_password(account, account_name, provider_config)
 
-	if not all_cookies:
-		return False, None, None
-
-	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
-
-	return run_check_in_requests(
-		all_cookies,
-		account,
-		account_name,
-		provider_config,
-		api_user_override=resolved_api_user,
-		use_proxy=provider_config.use_proxy,
+	print(
+		f'[FAILED] {account_name}: 不支持的认证方式 "{auth_method}"，'
+		'请配置 auth="password"（email + password）或 auth="cookie"（cookies + api_user）'
 	)
+	return False, None, None
 
 
 def run_check_in_requests(

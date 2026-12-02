@@ -92,7 +92,7 @@ class AppConfig:
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
 				use_proxy=False,
-				persist_profile=True,
+				persist_profile=False,
 			),
 			'agentrouter': ProviderConfig(
 				name='agentrouter',
@@ -104,7 +104,7 @@ class AppConfig:
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc'],
 				use_proxy=True,
-				persist_profile=True,
+				persist_profile=False,
 			),
 		}
 
@@ -145,17 +145,30 @@ class AppConfig:
 		return self.providers.get(name)
 
 
+AUTH_ALIASES: Dict[str, str] = {
+	'password': 'password',  # nosec B105 - 认证方式名称，不是凭据
+	'email': 'password',
+	'credentials': 'password',
+	'cookie': 'cookie',
+	'cookies': 'cookie',
+	'session': 'cookie',
+	'github': 'github',
+	'github_oauth': 'github',
+}
+
+
 @dataclass
 class AccountConfig:
 	"""账号配置"""
 
-	cookies: dict | str | None
+	cookies: dict | str | None = None
 	api_user: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
 	login_method: str | None = None  # 'email' | 'github' | None(auto)
+	auth: str | None = None  # 'password' | 'cookie' | 'github'，留空则按字段自动推断
 	github_cookies: dict | str | None = None
 
 	@classmethod
@@ -173,6 +186,7 @@ class AccountConfig:
 			password=data.get('password'),
 			login_method=data.get('login_method'),
 			github_cookies=data.get('github_cookies'),
+			auth=data.get('auth'),
 		)
 
 	def has_login_credentials(self) -> bool:
@@ -184,6 +198,24 @@ class AccountConfig:
 	def has_github_credentials(self) -> bool:
 		"""是否配置了 GitHub OAuth 登录（通过 GitHub 会话 cookies）"""
 		return bool(self.github_cookies)
+
+	def resolve_auth_method(self) -> str | None:
+		"""解析账号使用的认证方式。
+
+		显式 ``auth`` 优先，其次按现有字段推断：账密 > GitHub cookies > session cookies。
+		显式配置了无法识别的值时返回 None，由配置校验层给出明确报错。
+		"""
+		if self.auth:
+			return AUTH_ALIASES.get(self.auth.strip().lower())
+		if self.login_method == 'github' and self.github_cookies:
+			return 'github'
+		if self.email and self.password:
+			return 'password'
+		if self.github_cookies:
+			return 'github'
+		if self.cookies:
+			return 'cookie'
+		return None
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -220,7 +252,7 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				has_github_auth = bool(account_dict.get('github_cookies'))
 				if not has_login and not has_github_auth:
 					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email/password or github login can omit it'
+						f'ERROR: Account {i + 1} missing required field (api_user) - 仅 email/password 登录可省略，cookie 认证必须提供'
 					)
 					return None
 
@@ -243,7 +275,29 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} name field cannot be empty')
 				return None
 
-			accounts.append(AccountConfig.from_dict(account_dict, i))
+			account = AccountConfig.from_dict(account_dict, i)
+			auth_method = account.resolve_auth_method()
+			if auth_method is None:
+				print(
+					f'ERROR: Account {i + 1} 无法判定认证方式，请配置 auth（"password" 或 "cookie"），或提供 email+password / cookies'
+				)
+				return None
+			if auth_method == 'github':
+				print(
+					f'ERROR: Account {i + 1} 使用了 github_cookies 认证，当前版本不再支持；请改用 auth="cookie"（cookies + api_user）或 email+password'
+				)
+				return None
+			if auth_method == 'cookie':
+				if not account.cookies:
+					print(f'ERROR: Account {i + 1} auth="cookie" 时必须配置 cookies')
+					return None
+				if not account.api_user:
+					print(f'ERROR: Account {i + 1} auth="cookie" 时必须配置 api_user（用于请求头 new-api-user）')
+					return None
+			if auth_method == 'password' and not (account.email and account.password):
+				print(f'ERROR: Account {i + 1} auth="password" 时必须同时配置 email 与 password')
+				return None
+			accounts.append(account)
 
 		return accounts
 	except Exception as e:

@@ -12,8 +12,8 @@ set -euo pipefail
 # ── 配置 ──────────────────────────────────────────────────────────────
 INTERVAL_HOURS="${CHECKIN_INTERVAL:-6}"
 DATA_DIR="/app/checkin_data"
-BALANCE_FILE="balance_hash.txt"
-BALANCE_PATH="${DATA_DIR}/${BALANCE_FILE}"
+# 需要跨容器重启保留的状态文件（会链接到持久化卷）
+PERSIST_FILES=("balance_hash.txt" "cookies_state.json")
 
 # ── 日志 ──────────────────────────────────────────────────────────────
 log_info()  { echo "[INFO]  $(date '+%Y-%m-%d %T') $*"; }
@@ -26,12 +26,15 @@ init_data_dir() {
         mkdir -p "$DATA_DIR"
         log_info "Created data directory: $DATA_DIR"
     fi
-    # 将 balance_hash.txt 链接到持久化卷
-    if [ ! -L "/app/${BALANCE_FILE}" ]; then
-        mv -f "/app/${BALANCE_FILE}" "${BALANCE_PATH}" 2>/dev/null || true
-        ln -sf "${BALANCE_PATH}" "/app/${BALANCE_FILE}"
-        log_info "Balance hash file linked to volume"
-    fi
+    # 将需要持久化的状态文件链接到卷（balance_hash.txt / cookies_state.json）
+    local file
+    for file in "${PERSIST_FILES[@]}"; do
+        if [ ! -L "/app/${file}" ]; then
+            mv -f "/app/${file}" "${DATA_DIR}/${file}" 2>/dev/null || true
+            ln -sf "${DATA_DIR}/${file}" "/app/${file}"
+            log_info "Linked ${file} to volume"
+        fi
+    done
 }
 
 # ── 环境检查 ──────────────────────────────────────────────────────────

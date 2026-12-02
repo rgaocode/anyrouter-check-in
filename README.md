@@ -81,15 +81,17 @@
 **字段说明**：
 
 - `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
+- `cookies`：session cookies，cookie 认证方式（`auth: "cookie"`）下为必需
 - `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
+- `auth` (可选)：显式指定认证方式，可选 `"password"` 或 `"cookie"`；用于「同时有账密和 cookies 但想走 cookie」的场景
 
 **默认值说明**：
 
 - 如果未提供 `provider` 字段，默认使用 `anyrouter`（向后兼容）
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
+- 如果未提供 `auth` 字段，会按字段自动推断：`email` + `password` → 账密登录，`github_cookies` → GitHub 登录，仅 `cookies` → cookie 认证
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
 如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
@@ -179,6 +181,53 @@
   }
 ]
 ```
+
+### cookie 认证（无账密站点）
+
+个别站点只提供会话 cookie、没有可用的账密登录。这类账号显式配置 `auth` 为 `"cookie"` 并提供 `cookies` + `api_user` 即可，
+账密账号的行为完全不受影响：
+
+```json
+[
+  {
+    "name": "主站主账号",
+    "provider": "anyrouter",
+    "email": "account@example.com",
+    "password": "your_password"
+  },
+  {
+    "name": "新站点小号",
+    "provider": "newsite",
+    "auth": "cookie",
+    "cookies": "session=xxxx; acw_tc=yyyy",
+    "api_user": "12345"
+  }
+]
+```
+
+新站点的站点级参数通过 `PROVIDERS` 声明（NewAPI/OneAPI 系站点示例）：
+
+```json
+{
+  "newsite": {
+    "domain": "https://newsite.example.com",
+    "sign_in_path": "/api/user/sign_in",
+    "user_info_path": "/api/user/self",
+    "api_user_key": "new-api-user"
+  }
+}
+```
+
+**cookie 模式的执行方式**：
+
+- 把配置里的 cookies 注入无痕浏览器上下文，访问 `/console` 校验登录态，再在浏览器内调用签到接口，
+  因此站点即使有 WAF（阿里云 `acw_tc` 等）也不需要额外配置 `bypass_method`
+- 签到结束后把浏览器内的最新 cookie 回写到 `cookies_state.json`（已加入 `.gitignore`；
+  Docker 部署时由 entrypoint 链接到 `checkin_data` 卷），下一轮优先复用，会话滑动过期时可自动续期
+- 只有在 `ANYROUTER_ACCOUNTS` 里的 cookies 被手动更新后，才会忽略缓存改用新值
+- cookie 失效时会明确报错并推送「cookies 已失效」通知，不会静默失败
+
+> 安全提示：`cookies_state.json` 内含账号凭据，请勿提交到仓库；Docker 部署时它位于持久化卷内。
 
 ## 自定义 Provider 配置（可选）
 

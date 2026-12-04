@@ -82,16 +82,19 @@
 
 - `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
 - `cookies`：session cookies，cookie 认证方式（`auth: "cookie"`）下为必需
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `token`：站点后台生成的访问令牌（access token），token 认证方式（`type: "token"`）下为必需
+- `refresh_token`：站点登录态 cookie（如 `new_api_refresh`），refresh 认证方式（`type: "refresh"`）下为必需
+- `api_user`：cookie / token / refresh 认证时用于请求头的 new-api-user 参数；邮箱密码登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
-- `auth` (可选)：显式指定认证方式，可选 `"password"` 或 `"cookie"`；用于「同时有账密和 cookies 但想走 cookie」的场景
+- `auth` / `type` (可选)：显式指定认证方式，可选 `"password"`、`"cookie"`、`"token"` 或 `"refresh"`
+  （两个字段等价，同时出现时以 `auth` 为准；不写则按字段自动推断：账密 → token → refresh_token → cookies）
 
 **默认值说明**：
 
 - 如果未提供 `provider` 字段，默认使用 `anyrouter`（向后兼容）
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
-- 如果未提供 `auth` 字段，会按字段自动推断：`email` + `password` → 账密登录，`github_cookies` → GitHub 登录，仅 `cookies` → cookie 认证
+- 如果未提供 `auth` 字段，会按字段自动推断：`email` + `password` → 账密登录，`token` → access token 认证，`github_cookies` → GitHub 登录，仅 `cookies` → cookie 认证
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
 如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
@@ -228,6 +231,106 @@
 - cookie 失效时会明确报错并推送「cookies 已失效」通知，不会静默失败
 
 > 安全提示：`cookies_state.json` 内含账号凭据，请勿提交到仓库；Docker 部署时它位于持久化卷内。
+
+### access token 认证（无需浏览器）
+
+部分站点（NewAPI/OneAPI 系）的控制台以「访问令牌（access token）」鉴权，这类账号可以直接用 token 签到：
+全程只发 HTTP 请求，不启动浏览器，速度更快、也不依赖 Chromium。
+
+```json
+[
+  {
+    "name": "主站主账号",
+    "provider": "anyrouter",
+    "email": "account@example.com",
+    "password": "your_password"
+  },
+  {
+    "name": "新站点令牌号",
+    "provider": "newsite",
+    "auth": "token",
+    "token": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "api_user": "12345"
+  }
+]
+```
+
+**获取 token**：
+
+1. 登录站点 → 控制台 → 个人设置，找到「访问令牌 / Access Token」并复制；
+2. 或者 F12 → Network 里任意接口请求的 `Authorization` 请求头值（形如 32 位字符串，带不带 `Bearer ` 前缀都可以）。
+
+**token 模式的执行方式**：
+
+- 请求头固定为 `Authorization: <token>` + `New-Api-User: <api_user>`，两者缺一不可
+  （缺少 `New-Api-User` 时站点返回「未提供 New-Api-User」）；
+- provider 的 `sign_in_path` 为空（如 `agentrouter`）时，签到由 `/api/user/self` 请求自动触发；
+  配置了 `sign_in_path` 时先 POST 签到接口，再查询余额；
+- token 失效时日志会打印 `[HINT]` 提示，重新生成 token 并更新 `ANYROUTER_ACCOUNTS` 即可；
+- 三种认证方式可混用：同一份 `ANYROUTER_ACCOUNTS` 中账密、cookie、token 账号可以并存，逐账号按 `type`/`auth` 走各自分支
+
+**同一次运行里两种方式共存**（每个账号走自己的认证方式，互不影响）：
+
+```json
+[
+  {
+    "name": "主站主账号",
+    "provider": "anyrouter",
+    "type": "password",
+    "email": "account@example.com",
+    "password": "your_password"
+  },
+  {
+    "name": "令牌号",
+    "provider": "newsite",
+    "type": "token",
+    "token": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "api_user": "12345"
+  }
+]
+```
+
+### refresh token 认证（登录态在 HttpOnly cookie 的站点）
+
+有些站点（如「拼车站」`api.apichatgpt.org`）不提供长期访问令牌：控制台用 **15 分钟短效 JWT**
+（`Authorization: Bearer eyJ...`），续期靠 HttpOnly cookie `new_api_refresh`，页面 JS 读不到它，生成长期令牌又会被
+「安全验证」拦住。这类账号可以把 cookie 值交给脚本，每轮先换 token 再签到：
+
+```json
+[
+  {
+    "name": "拼车站",
+    "provider": "pinche",
+    "type": "refresh",
+    "refresh_token": "0a07cc51-xxxx-xxxx-xxxx-xxxxxxxxxxxx.88b73743xxxx",
+    "api_user": "10633"
+  }
+]
+```
+
+对应的 `PROVIDERS`（签到接口与刷新接口都可配置）：
+
+```json
+{
+  "pinche": {
+    "domain": "https://api.apichatgpt.org",
+    "sign_in_path": "/api/user/checkin",
+    "user_info_path": "/api/user/self",
+    "refresh_path": "/api/user/auth/refresh",
+    "refresh_cookie_name": "new_api_refresh"
+  }
+}
+```
+
+**取 cookie 值**：浏览器登录站点 → F12 → Application → Storage → Cookies → 选中站点
+→ 复制 `new_api_refresh` 的值（HttpOnly cookie 也能复制）。
+
+**执行方式**：
+
+- 每轮先 `POST {domain}{refresh_path}`（带 `Cookie: <refresh_cookie_name>=<值>`）换取 access token，再走 token 流程签到；
+- 站点若轮换 refresh cookie，新值会自动写入 `CHECKIN_REFRESH_STATE_FILE`（Docker 部署放在数据卷里），下一轮优先复用；
+- 刷新失败时日志会提示 `refresh token 可能已失效`，重新复制 cookie 更新配置即可；
+- `refresh_path` / `refresh_cookie_name` 可按站点自定义，默认值就是上面示例。
 
 ## 自定义 Provider 配置（可选）
 

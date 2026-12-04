@@ -8,7 +8,13 @@ import hashlib
 import json
 import os
 import sys
+import time
 from datetime import datetime
+
+try:  # Windows 本地开发没有 fcntl，运行时锁降级为不加锁
+	import fcntl
+except ImportError:  # pragma: no cover - 平台差异
+	fcntl = None
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -361,7 +367,17 @@ def get_user_info(client, headers, user_info_url: str):
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+			message = data.get('message') or 'Unknown error'
+			return {'success': False, 'error': f'Failed to get user info: {message}'}
+
+		error = f'Failed to get user info: HTTP {response.status_code}'
+		try:
+			message = (response.json() or {}).get('message')
+		except Exception:  # nosec B110
+			message = None
+		if message:
+			error = f'{error} - {message}'
+		return {'success': False, 'error': error}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
@@ -636,6 +652,218 @@ async def _check_in_with_cookie(
 			pass
 
 
+async def _check_in_with_token(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+) -> tuple[bool, dict | None, dict | None]:
+	"""access token 认证：只用 Authorization + New-Api-User 两个请求头，全程走 httpx，无需浏览器。
+
+	适用于控制台以访问令牌（access token）鉴权的 NewAPI/OneAPI 系站点：
+	- ``token`` 填站点后台「个人设置 → 访问令牌」生成的值；
+	- ``api_user`` 用于 ``new-api-user`` 请求头，缺失时站点返回「未提供 New-Api-User」；
+	- provider 的 ``sign_in_path`` 为空时（签到由用户信息接口触发），只请求 ``user_info_path``。
+	"""
+	if not account.token:
+		print(f'[FAILED] {account_name}: token 认证必须配置 token')
+		return False, None, None
+	if not account.api_user:
+		print(f'[FAILED] {account_name}: token 认证必须配置 api_user（用于请求头 {provider_config.api_user_key}）')
+		return False, None, None
+
+	auth_headers = {
+		'Authorization': account.token.strip(),
+		provider_config.api_user_key: account.api_user,
+	}
+	print(f'[AUTH] {account_name}: Using auth method -> access token')
+	print(f'[INFO] {account_name}: Check-in via HTTP API (no browser required)')
+
+	success, user_info_before, user_info_after = await asyncio.to_thread(
+		run_check_in_requests,
+		{},
+		account,
+		account_name,
+		provider_config,
+		api_user_override=account.api_user,
+		use_proxy=provider_config.use_proxy,
+		extra_headers=auth_headers,
+	)
+
+	if not success:
+		error_text = str(user_info_after.get('error', '')) if isinstance(user_info_after, dict) else ''
+		if '401' in error_text or 'access token' in error_text.lower() or 'New-Api-User' in error_text:
+			print(
+				f'[HINT] {account_name}: 访问令牌可能已失效或未配置 api_user，请在站点后台重新生成后更新配置（token）'
+			)
+
+	return success, user_info_before, user_info_after
+
+
+def _load_refresh_state() -> dict:
+	"""读取 refresh token 状态（站点换发新 cookie 时落盘，下一轮优先复用）。"""
+	path = os.getenv('CHECKIN_REFRESH_STATE_FILE', 'refresh_state.json')
+	try:
+		with open(path, encoding='utf-8') as handle:
+			data = json.load(handle)
+		return data if isinstance(data, dict) else {}
+	except Exception:  # nosec B110
+		return {}
+
+
+def _save_refresh_state(state: dict) -> bool:
+	path = os.getenv('CHECKIN_REFRESH_STATE_FILE', 'refresh_state.json')
+	try:
+		directory = os.path.dirname(path)
+		if directory:
+			os.makedirs(directory, exist_ok=True)
+		with open(path, 'w', encoding='utf-8') as handle:
+			json.dump(state, handle, ensure_ascii=False, indent=2)
+		return True
+	except Exception as e:
+		print(f'[WARN] Failed to save refresh state: {e}')
+		return False
+
+
+def _refresh_once(provider_config, cookie_value: str):
+	"""单次刷新尝试。返回 (access_token, rotated, expires_at, status_code, message)。"""
+	url = f'{provider_config.domain}{provider_config.refresh_path}'
+	headers = {
+		'Cookie': f'{provider_config.refresh_cookie_name}={cookie_value}',
+		'Content-Type': 'application/json',
+		'Accept': 'application/json',
+		'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+	}
+	client_kwargs: dict = {'timeout': 30.0}
+	proxy_url = get_proxy_server(use_proxy=provider_config.use_proxy)
+	if proxy_url:
+		client_kwargs['proxy'] = proxy_url
+
+	try:
+		with httpx.Client(**client_kwargs) as client:
+			response = client.post(url, headers=headers, json={})
+	except Exception as e:
+		return None, None, None, 0, f'请求异常 {str(e)[:60]}'
+
+	if response.status_code != 200:
+		return None, None, None, response.status_code, f'HTTP {response.status_code}'
+
+	try:
+		payload = response.json()
+	except Exception:
+		return None, None, None, response.status_code, '返回非 JSON'
+
+	data = payload.get('data') or {}
+	access_token = data.get('access_token')
+	if not payload.get('success') or not isinstance(access_token, str) or not access_token:
+		return None, None, None, response.status_code, str(payload.get('message') or '未返回 access_token')
+
+	rotated = None
+	for raw in response.headers.get_list('set-cookie'):
+		prefix = f'{provider_config.refresh_cookie_name}='
+		if raw.startswith(prefix):
+			value = raw[len(prefix) :].split(';', 1)[0]
+			if value and value != cookie_value:
+				rotated = value
+			break
+
+	expires_at = data.get('access_expires_at')
+	if not isinstance(expires_at, int | float):
+		expires_at = None
+	return access_token, rotated, expires_at, response.status_code, ''
+
+
+def _refresh_access_token(account_key: str, provider_config, refresh_token: str) -> str | None:
+	"""用登录态 refresh cookie 换取短效 access token（同步，供 asyncio.to_thread 调用）。
+
+	优先用状态文件里最新的（轮换后的）值；一旦失效（401/403）自动回退到配置里的值，
+	避免状态文件里的旧值挡住新配置；成功后把当前可用值写回状态文件。
+	"""
+	state = _load_refresh_state()
+	entry = state.get(account_key)
+	state_value = entry.get('refresh_token') if isinstance(entry, dict) else None
+
+	candidates: list[tuple[str, str]] = []
+	for value, source in ((state_value, 'state'), (refresh_token, 'config')):
+		if value and all(value != item[0] for item in candidates):
+			candidates.append((value, source))
+	if not candidates:
+		print('[FAILED] refresh token 为空')
+		return None
+
+	for value, source in candidates:
+		access_token, rotated, expires_at, status, message = _refresh_once(provider_config, value)
+		if not access_token:
+			if status in (401, 403):
+				print(f'[WARN] {source} 中的 refresh token 无效（{message}），尝试下一个来源')
+				continue
+			print(f'[FAILED] refresh 失败: {message}')
+			return None
+
+		if source == 'config' and state_value:
+			print('[INFO] 状态文件里的 refresh token 已失效，已改用配置中的值')
+
+		new_value = rotated or value
+		if new_value != state_value:
+			state[account_key] = {'refresh_token': new_value}
+			state_file = os.getenv('CHECKIN_REFRESH_STATE_FILE')
+			if _save_refresh_state(state):
+				kind = '轮换后的新值' if rotated else '当前可用值'
+				print(f'[INFO] refresh token 已保存（{kind}）到 {state_file}')
+
+		if expires_at:
+			until = datetime.fromtimestamp(expires_at).strftime('%Y-%m-%d %H:%M:%S')
+			print(f'[INFO] access token 已刷新，有效期至 {until}')
+		else:
+			print('[INFO] access token 已刷新')
+		return access_token
+
+	return None
+
+
+async def _check_in_with_refresh(
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+) -> tuple[bool, dict | None, dict | None]:
+	"""refresh token 认证：用登录态 cookie 换短效 access token，再走 HTTP 签到，无需浏览器。
+
+	适用于登录态存放在 HttpOnly cookie、控制台用短效 JWT（`Authorization: Bearer ...`）鉴权的站点。
+	"""
+	if not account.refresh_token:
+		print(f'[FAILED] {account_name}: refresh 认证必须配置 refresh_token')
+		return False, None, None
+	if not account.api_user:
+		print(f'[FAILED] {account_name}: refresh 认证必须配置 api_user（用于请求头 {provider_config.api_user_key}）')
+		return False, None, None
+
+	print(f'[AUTH] {account_name}: Using auth method -> refresh token')
+	account_key = build_account_key(account.provider, account_name)
+	access_token = await asyncio.to_thread(_refresh_access_token, account_key, provider_config, account.refresh_token)
+	if not access_token:
+		print(
+			f'[HINT] {account_name}: refresh token 可能已失效，请从浏览器 cookie（{provider_config.refresh_cookie_name}）重新复制后更新配置'
+		)
+		return False, None, None
+
+	auth_value = access_token if access_token.lower().startswith('bearer ') else f'Bearer {access_token}'
+	auth_headers = {
+		'Authorization': auth_value,
+		provider_config.api_user_key: account.api_user,
+	}
+	print(f'[INFO] {account_name}: Check-in via HTTP API (no browser required)')
+
+	return await asyncio.to_thread(
+		run_check_in_requests,
+		{},
+		account,
+		account_name,
+		provider_config,
+		api_user_override=account.api_user,
+		use_proxy=provider_config.use_proxy,
+		extra_headers=auth_headers,
+	)
+
+
 async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
@@ -651,12 +879,17 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	auth_method = account.resolve_auth_method()
 	if auth_method == 'cookie':
 		return await _check_in_with_cookie(account, account_name, provider_config)
+	if auth_method == 'token':
+		return await _check_in_with_token(account, account_name, provider_config)
+	if auth_method == 'refresh':
+		return await _check_in_with_refresh(account, account_name, provider_config)
 	if auth_method == 'password':
 		return await _check_in_with_password(account, account_name, provider_config)
 
 	print(
 		f'[FAILED] {account_name}: 不支持的认证方式 "{auth_method}"，'
-		'请配置 auth="password"（email + password）或 auth="cookie"（cookies + api_user）'
+		'请配置 auth / type="password"（email + password）、"cookie"（cookies + api_user）、'
+		'"token"（token + api_user）或 "refresh"（refresh_token + api_user）'
 	)
 	return False, None, None
 
@@ -669,6 +902,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
+	extra_headers: dict | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
@@ -702,6 +936,8 @@ def run_check_in_requests(
 			api_user = api_user_override or account.api_user
 			if api_user:
 				headers[provider_config.api_user_key] = api_user
+			if extra_headers:
+				headers.update(extra_headers)
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
@@ -893,16 +1129,100 @@ async def main():
 	sys.exit(0 if success_count > 0 else 1)
 
 
-def run_main():
-	"""运行主函数的包装函数"""
+async def keepalive_refresh() -> int:
+	"""只给 refresh 类账号续期 access token（保活），不执行签到。
+
+	站点若对 refresh token 做轮换/闲置回收，长时间不刷新就会失效；
+	由容器按 CHECKIN_KEEPALIVE_MINUTES 周期跑这个模式，让令牌链路一直活着。
+	"""
+	app_config = AppConfig.load_from_env()
+	accounts = load_accounts_config()
+	if not accounts:
+		print('[FAILED] Unable to load account configuration')
+		return 1
+
+	refreshed = 0
+	failed = 0
+	for index, account in enumerate(accounts):
+		account_name = account.get_display_name(index)
+		if account.resolve_auth_method() != 'refresh':
+			continue
+		provider_config = app_config.get_provider(account.provider)
+		if not provider_config:
+			print(f'[FAILED] {account_name}: Provider "{account.provider}" not found in configuration')
+			failed += 1
+			continue
+		account_key = build_account_key(account.provider, account_name)
+		access_token = await asyncio.to_thread(
+			_refresh_access_token, account_key, provider_config, account.refresh_token
+		)
+		if access_token:
+			refreshed += 1
+			print(f'[KEEPALIVE] {account_name}: access token 已续期')
+		else:
+			failed += 1
+			print(f'[KEEPALIVE] {account_name}: 续期失败，请更新 refresh_token')
+
+	if refreshed == 0 and failed == 0:
+		print('[KEEPALIVE] 没有 refresh 类账号，跳过')
+	elif refreshed:
+		print(f'[KEEPALIVE] 完成：续期 {refreshed} 个，失败 {failed} 个')
+
+	return 0 if failed == 0 else 1
+
+
+def acquire_run_lock():
+	"""同一时间只让一个进程刷新/签到，避免 refresh token 并发轮换互相顶掉。"""
+	lock_path = os.getenv('CHECKIN_LOCK_FILE', '').strip()
+	if not lock_path or fcntl is None:
+		return None
 	try:
+		handle = open(lock_path, 'a+')
+	except Exception as e:
+		print(f'[WARN] 无法打开运行锁 {lock_path}: {e}')
+		return None
+	deadline = time.time() + float(os.getenv('CHECKIN_LOCK_TIMEOUT', '900'))
+	waited = False
+	while True:
+		try:
+			fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+			if waited:
+				print('[INFO] 已获得运行锁')
+			return handle
+		except OSError:
+			if not waited:
+				print('[INFO] 等待其他进程释放运行锁...')
+				waited = True
+			if time.time() > deadline:
+				print('[WARN] 等待运行锁超时，继续执行（可能与其它进程并发）')
+				handle.close()
+				return None
+			time.sleep(5)
+
+
+def run_main():
+	"""运行主函数的包装函数。支持 `refresh-only` 参数：只续期令牌，不签到。"""
+	mode = sys.argv[1].strip().lower() if len(sys.argv) > 1 else 'full'
+	lock = None
+	try:
+		lock = acquire_run_lock()
+		if mode in ('refresh-only', 'keepalive'):
+			sys.exit(asyncio.run(keepalive_refresh()))
 		asyncio.run(main())
 	except KeyboardInterrupt:
 		print('\n[WARNING] Program interrupted by user')
 		sys.exit(1)
+	except SystemExit:
+		raise
 	except Exception as e:
 		print(f'\n[FAILED] Error occurred during program execution: {e}')
 		sys.exit(1)
+	finally:
+		if lock is not None:
+			try:
+				lock.close()
+			except Exception:  # nosec B110
+				pass
 
 
 if __name__ == '__main__':

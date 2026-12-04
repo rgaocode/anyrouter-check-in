@@ -19,6 +19,8 @@ class ProviderConfig:
 	sign_in_path: str | None = '/api/user/sign_in'
 	user_info_path: str = '/api/user/self'
 	api_user_key: str = 'new-api-user'
+	refresh_path: str = '/api/user/auth/refresh'
+	refresh_cookie_name: str = 'new_api_refresh'
 	bypass_method: Literal['waf_cookies'] | None = None
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
@@ -57,6 +59,10 @@ class ProviderConfig:
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
+			refresh_path=data.get('refresh_path', defaults.refresh_path if defaults else '/api/user/auth/refresh'),
+			refresh_cookie_name=data.get(
+				'refresh_cookie_name', defaults.refresh_cookie_name if defaults else 'new_api_refresh'
+			),
 			bypass_method=data.get('bypass_method', defaults.bypass_method if defaults else None),
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
 			use_proxy=data.get('use_proxy', default_use_proxy),
@@ -152,6 +158,12 @@ AUTH_ALIASES: Dict[str, str] = {
 	'cookie': 'cookie',
 	'cookies': 'cookie',
 	'session': 'cookie',
+	'token': 'token',
+	'access_token': 'token',
+	'access-token': 'token',
+	'api_token': 'token',
+	'refresh': 'refresh',
+	'refresh_token': 'refresh',
 	'github': 'github',
 	'github_oauth': 'github',
 }
@@ -163,12 +175,14 @@ class AccountConfig:
 
 	cookies: dict | str | None = None
 	api_user: str | None = None
+	token: str | None = None
+	refresh_token: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
 	login_method: str | None = None  # 'email' | 'github' | None(auto)
-	auth: str | None = None  # 'password' | 'cookie' | 'github'，留空则按字段自动推断
+	auth: str | None = None  # 'password' | 'cookie' | 'token' | 'refresh' | 'github'（也可用 type），留空则自动推断
 	github_cookies: dict | str | None = None
 
 	@classmethod
@@ -180,13 +194,16 @@ class AccountConfig:
 		return cls(
 			cookies=data.get('cookies'),
 			api_user=data.get('api_user'),
+			token=data.get('token') or data.get('access_token'),
+			refresh_token=data.get('refresh_token'),
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
 			login_method=data.get('login_method'),
 			github_cookies=data.get('github_cookies'),
-			auth=data.get('auth'),
+			# auth 为主字段名，type 作为等价别名（二者都写时以 auth 为准）
+			auth=data.get('auth') or data.get('type'),
 		)
 
 	def has_login_credentials(self) -> bool:
@@ -199,10 +216,18 @@ class AccountConfig:
 		"""是否配置了 GitHub OAuth 登录（通过 GitHub 会话 cookies）"""
 		return bool(self.github_cookies)
 
+	def has_token_credentials(self) -> bool:
+		"""是否配置了 access token 认证（站点后台生成的访问令牌）"""
+		return bool(self.token and self.api_user)
+
+	def has_refresh_credentials(self) -> bool:
+		"""是否配置了 refresh token 认证（站点登录态 cookie，用于换取短效 access token）"""
+		return bool(self.refresh_token and self.api_user)
+
 	def resolve_auth_method(self) -> str | None:
 		"""解析账号使用的认证方式。
 
-		显式 ``auth`` 优先，其次按现有字段推断：账密 > GitHub cookies > session cookies。
+		显式 ``auth`` 优先，其次按现有字段推断：账密 > access token > refresh token > GitHub cookies > session cookies。
 		显式配置了无法识别的值时返回 None，由配置校验层给出明确报错。
 		"""
 		if self.auth:
@@ -211,6 +236,10 @@ class AccountConfig:
 			return 'github'
 		if self.email and self.password:
 			return 'password'
+		if self.token:
+			return 'token'
+		if self.refresh_token:
+			return 'refresh'
 		if self.github_cookies:
 			return 'github'
 		if self.cookies:
@@ -252,13 +281,15 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				has_github_auth = bool(account_dict.get('github_cookies'))
 				if not has_login and not has_github_auth:
 					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - 仅 email/password 登录可省略，cookie 认证必须提供'
+						f'ERROR: Account {i + 1} missing required field (api_user) - 仅 email/password 登录可省略，cookie / token / refresh 认证必须提供'
 					)
 					return None
 
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
 			has_login = account_dict.get('email') and account_dict.get('password')
 			has_github = bool(account_dict.get('github_cookies'))
+			has_token = bool(account_dict.get('token') or account_dict.get('access_token'))
+			has_refresh = bool(account_dict.get('refresh_token'))
 			login_method = account_dict.get('login_method')
 
 			if login_method == 'github' and not has_github:
@@ -267,8 +298,10 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				)
 				return None
 
-			if not has_cookies and not has_login and not has_github:
-				print(f'ERROR: Account {i + 1} must have cookies, email+password, or github credentials')
+			if not has_cookies and not has_login and not has_github and not has_token and not has_refresh:
+				print(
+					f'ERROR: Account {i + 1} must have cookies, email+password, token, refresh_token, or github credentials'
+				)
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
@@ -279,7 +312,8 @@ def load_accounts_config() -> list[AccountConfig] | None:
 			auth_method = account.resolve_auth_method()
 			if auth_method is None:
 				print(
-					f'ERROR: Account {i + 1} 无法判定认证方式，请配置 auth（"password" 或 "cookie"），或提供 email+password / cookies'
+					f'ERROR: Account {i + 1} 无法判定认证方式，请配置 auth / type（"password" / "cookie" / "token" / "refresh"），'
+					'或提供 email+password / cookies / token / refresh_token'
 				)
 				return None
 			if auth_method == 'github':
@@ -293,6 +327,20 @@ def load_accounts_config() -> list[AccountConfig] | None:
 					return None
 				if not account.api_user:
 					print(f'ERROR: Account {i + 1} auth="cookie" 时必须配置 api_user（用于请求头 new-api-user）')
+					return None
+			if auth_method == 'token':
+				if not account.token:
+					print(f'ERROR: Account {i + 1} auth="token" 时必须配置 token（站点后台生成的访问令牌）')
+					return None
+				if not account.api_user:
+					print(f'ERROR: Account {i + 1} auth="token" 时必须配置 api_user（用于请求头 new-api-user）')
+					return None
+			if auth_method == 'refresh':
+				if not account.refresh_token:
+					print(f'ERROR: Account {i + 1} auth="refresh" 时必须配置 refresh_token（站点登录态 cookie 值）')
+					return None
+				if not account.api_user:
+					print(f'ERROR: Account {i + 1} auth="refresh" 时必须配置 api_user（用于请求头 new-api-user）')
 					return None
 			if auth_method == 'password' and not (account.email and account.password):
 				print(f'ERROR: Account {i + 1} auth="password" 时必须同时配置 email 与 password')

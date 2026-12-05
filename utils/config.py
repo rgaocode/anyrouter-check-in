@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+from utils.logger import error, info, warn
+
 
 @dataclass
 class ProviderConfig:
@@ -32,7 +34,7 @@ class ProviderConfig:
 			for item in self.waf_cookie_names:
 				name = '' if not item or not isinstance(item, str) else item.strip()
 				if not name:
-					print(f'[WARNING] Found invalid WAF cookie name: {item}')
+					warn(f'Found invalid WAF cookie name: {item}')
 					continue
 
 				required_waf_cookies.add(name)
@@ -121,7 +123,7 @@ class AppConfig:
 				providers_data = json.loads(providers_str)
 
 				if not isinstance(providers_data, dict):
-					print('[WARNING] PROVIDERS must be a JSON object, ignoring custom providers')
+					warn('PROVIDERS must be a JSON object, ignoring custom providers')
 					return cls(providers=providers)
 
 				# 解析自定义 providers,会覆盖默认配置
@@ -133,16 +135,14 @@ class AppConfig:
 							defaults=providers.get(name),
 						)
 					except Exception as e:
-						print(f'[WARNING] Failed to parse provider "{name}": {e}, skipping')
+						warn(f'Failed to parse provider "{name}": {e}, skipping')
 						continue
 
-				print(f'[INFO] Loaded {len(providers_data)} custom provider(s) from PROVIDERS environment variable')
+				info(f'Loaded {len(providers_data)} custom provider(s) from PROVIDERS environment variable')
 			except json.JSONDecodeError as e:
-				print(
-					f'[WARNING] Failed to parse PROVIDERS environment variable: {e}, using default configuration only'
-				)
+				warn(f'Failed to parse PROVIDERS environment variable: {e}, using default configuration only')
 			except Exception as e:
-				print(f'[WARNING] Error loading PROVIDERS: {e}, using default configuration only')
+				warn(f'Error loading PROVIDERS: {e}, using default configuration only')
 
 		return cls(providers=providers)
 
@@ -255,33 +255,34 @@ def load_accounts_config() -> list[AccountConfig] | None:
 	"""从环境变量加载账号配置"""
 	accounts_str = os.getenv('ANYROUTER_ACCOUNTS')
 	if not accounts_str:
-		print('ERROR: ANYROUTER_ACCOUNTS environment variable not found')
+		error('ANYROUTER_ACCOUNTS environment variable not found')
 		return None
 
 	try:
 		accounts_data = json.loads(accounts_str)
 	except json.JSONDecodeError as e:
-		print(f'ERROR: ANYROUTER_ACCOUNTS JSON 解析失败: {e}')
-		print('HINT: 常见原因 - 末尾多余逗号、使用了单引号、包含注释、或换行格式问题')
+		error(f'ANYROUTER_ACCOUNTS JSON 解析失败: {e}')
+		warn('常见原因 - 末尾多余逗号、使用了单引号、包含注释、或换行格式问题', tag='HINT')
 		return None
 
 	try:
 		if not isinstance(accounts_data, list):
-			print('ERROR: Account configuration must use array format [{}]')
+			error('Account configuration must use array format [{}]')
 			return None
 
 		accounts = []
 		for i, account_dict in enumerate(accounts_data):
 			if not isinstance(account_dict, dict):
-				print(f'ERROR: Account {i + 1} configuration format is incorrect')
+				error(f'Account {i + 1} configuration format is incorrect')
 				return None
 
 			if 'api_user' not in account_dict:
 				has_login = account_dict.get('email') and account_dict.get('password')
 				has_github_auth = bool(account_dict.get('github_cookies'))
 				if not has_login and not has_github_auth:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - 仅 email/password 登录可省略，cookie / token / refresh 认证必须提供'
+					error(
+						f'Account {i + 1} missing required field (api_user) - '
+						'仅 email/password 登录可省略，cookie / token / refresh 认证必须提供'
 					)
 					return None
 
@@ -293,61 +294,60 @@ def load_accounts_config() -> list[AccountConfig] | None:
 			login_method = account_dict.get('login_method')
 
 			if login_method == 'github' and not has_github:
-				print(
-					f'ERROR: Account {i + 1} login_method is "github" but missing github_cookies'
-				)
+				error(f'Account {i + 1} login_method is "github" but missing github_cookies')
 				return None
 
 			if not has_cookies and not has_login and not has_github and not has_token and not has_refresh:
-				print(
-					f'ERROR: Account {i + 1} must have cookies, email+password, token, refresh_token, or github credentials'
+				error(
+					f'Account {i + 1} must have cookies, email+password, token, refresh_token, or github credentials'
 				)
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
-				print(f'ERROR: Account {i + 1} name field cannot be empty')
+				error(f'Account {i + 1} name field cannot be empty')
 				return None
 
 			account = AccountConfig.from_dict(account_dict, i)
 			auth_method = account.resolve_auth_method()
 			if auth_method is None:
-				print(
-					f'ERROR: Account {i + 1} 无法判定认证方式，请配置 auth / type（"password" / "cookie" / "token" / "refresh"），'
+				error(
+					f'Account {i + 1} 无法判定认证方式，请配置 auth / type（"password" / "cookie" / "token" / "refresh"），'
 					'或提供 email+password / cookies / token / refresh_token'
 				)
 				return None
 			if auth_method == 'github':
-				print(
-					f'ERROR: Account {i + 1} 使用了 github_cookies 认证，当前版本不再支持；请改用 auth="cookie"（cookies + api_user）或 email+password'
+				error(
+					f'Account {i + 1} 使用了 github_cookies 认证，当前版本不再支持；'
+					'请改用 auth="cookie"（cookies + api_user）或 email+password'
 				)
 				return None
 			if auth_method == 'cookie':
 				if not account.cookies:
-					print(f'ERROR: Account {i + 1} auth="cookie" 时必须配置 cookies')
+					error(f'Account {i + 1} auth="cookie" 时必须配置 cookies')
 					return None
 				if not account.api_user:
-					print(f'ERROR: Account {i + 1} auth="cookie" 时必须配置 api_user（用于请求头 new-api-user）')
+					error(f'Account {i + 1} auth="cookie" 时必须配置 api_user（用于请求头 new-api-user）')
 					return None
 			if auth_method == 'token':
 				if not account.token:
-					print(f'ERROR: Account {i + 1} auth="token" 时必须配置 token（站点后台生成的访问令牌）')
+					error(f'Account {i + 1} auth="token" 时必须配置 token（站点后台生成的访问令牌）')
 					return None
 				if not account.api_user:
-					print(f'ERROR: Account {i + 1} auth="token" 时必须配置 api_user（用于请求头 new-api-user）')
+					error(f'Account {i + 1} auth="token" 时必须配置 api_user（用于请求头 new-api-user）')
 					return None
 			if auth_method == 'refresh':
 				if not account.refresh_token:
-					print(f'ERROR: Account {i + 1} auth="refresh" 时必须配置 refresh_token（站点登录态 cookie 值）')
+					error(f'Account {i + 1} auth="refresh" 时必须配置 refresh_token（站点登录态 cookie 值）')
 					return None
 				if not account.api_user:
-					print(f'ERROR: Account {i + 1} auth="refresh" 时必须配置 api_user（用于请求头 new-api-user）')
+					error(f'Account {i + 1} auth="refresh" 时必须配置 api_user（用于请求头 new-api-user）')
 					return None
 			if auth_method == 'password' and not (account.email and account.password):
-				print(f'ERROR: Account {i + 1} auth="password" 时必须同时配置 email 与 password')
+				error(f'Account {i + 1} auth="password" 时必须同时配置 email 与 password')
 				return None
 			accounts.append(account)
 
 		return accounts
 	except Exception as e:
-		print(f'ERROR: Account configuration format is incorrect: {e}')
+		error(f'Account configuration format is incorrect: {e}')
 		return None

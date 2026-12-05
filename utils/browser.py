@@ -12,7 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from utils.debug import debug_print, is_debug_enabled
+from utils.debug import is_debug_enabled
+from utils.logger import debug, error, info, success, warn
 from utils.popups import dismiss_popups, setup_popup_guard
 from utils.proxy import get_playwright_proxy
 
@@ -228,7 +229,7 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 	extra_args: list[str] = []
 	if not proxy:
 		if use_proxy:
-			print('[WARN] Provider requires proxy but CHECKIN_PROXY_URL is not set')
+			warn('Provider requires proxy but CHECKIN_PROXY_URL is not set')
 		else:
 			# 显式直连：通过 Chromium 原生参数绕过系统级代理（Windows Internet Settings / HTTP_PROXY env），
 			# 避免继承不可达代理导致 ERR_PROXY_CONNECTION_FAILED。
@@ -237,14 +238,14 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 		launch_kwargs['proxy'] = proxy
 		if proxy.get('server') != 'direct://':
 			if is_debug_enabled():
-				msg = f'[INFO] Browser proxy enabled: {proxy["server"]}'
+				msg = f'Browser proxy enabled: {proxy["server"]}'
 				if proxy.get('bypass'):
 					msg += f' (bypass: {proxy["bypass"]})'
-				print(msg)
+				info(msg)
 			else:
-				print('[INFO] Browser proxy enabled')
+				info('Browser proxy enabled')
 	elif extra_args:
-		print('[INFO] Browser forced to direct connection (bypassing system proxy)')
+		info('Browser forced to direct connection (bypassing system proxy)')
 
 	if extra_args:
 		existing_args = launch_kwargs.get('args') or []
@@ -293,10 +294,10 @@ async def save_login_screenshot(
 	try:
 		await page.screenshot(path=str(path), full_page=True, timeout=15_000)
 		_pending_notify_screenshots.append(path)
-		print(f'[INFO] Screenshot saved: {path}')
+		info(f'Screenshot saved: {path}')
 		return path
 	except Exception as exc:
-		print(f'[WARN] Failed to save screenshot ({label}): {exc}')
+		warn(f'Failed to save screenshot ({label}): {exc}')
 		return None
 
 
@@ -321,7 +322,7 @@ async def wait_for_site_ready(page: Page, timeout_ms: int = WAF_READY_TIMEOUT_MS
 		await asyncio.sleep(3)
 	closed = await dismiss_popups(page)
 	if closed:
-		print(f'[INFO] Dismissed {closed} popup dialog(s)')
+		info(f'Dismissed {closed} popup dialog(s)')
 
 
 async def _wait_for_optional_load_state(page: Page, state: str, timeout_ms: int) -> bool:
@@ -329,7 +330,7 @@ async def _wait_for_optional_load_state(page: Page, state: str, timeout_ms: int)
 		await page.wait_for_load_state(state, timeout=timeout_ms)
 		return True
 	except Exception as exc:  # nosec B110
-		debug_print(f'[INFO] Optional load state "{state}" not reached within {timeout_ms}ms: {exc}')
+		debug(f'Optional load state "{state}" not reached within {timeout_ms}ms: {exc}')
 		return False
 
 
@@ -363,17 +364,17 @@ async def navigate_login_page(
 	attempt_timeout = min(timeout_ms, 60_000)
 
 	try:
-		print(f'[INFO] Warming up {base_url} before login')
+		info(f'Warming up {base_url} before login')
 		await page.goto(base_url, wait_until='load', timeout=attempt_timeout)
 		await _settle_page(page, 3, 15_000)
 		closed = await dismiss_popups(page)
 		if closed:
-			print(f'[INFO] Dismissed {closed} popup dialog(s) during warmup')
+			info(f'Dismissed {closed} popup dialog(s) during warmup')
 	except Exception as exc:
-		print(f'[WARN] Warmup navigation failed: {exc}')
+		warn(f'Warmup navigation failed: {exc}')
 
 	for attempt in range(3):
-		print(f'[INFO] Navigating login page (attempt {attempt + 1}/3): {login_url}')
+		info(f'Navigating login page (attempt {attempt + 1}/3): {login_url}')
 		await page.goto(login_url, wait_until='load', timeout=attempt_timeout)
 		await _settle_page(page, 5, 20_000)
 
@@ -382,7 +383,7 @@ async def navigate_login_page(
 			if await page.evaluate(_LOGIN_SHELL_READY_JS):
 				return
 
-		print(f'[WARN] Login page shell not ready on attempt {attempt + 1}')
+		warn(f'Login page shell not ready on attempt {attempt + 1}')
 		await _log_login_page_state(page)
 		if provider and account_name:
 			await save_login_screenshot(page, provider, account_name, f'login-shell-attempt-{attempt + 1}')
@@ -473,7 +474,7 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 
 	page.on('response', on_response)
 	try:
-		print(f'[INFO] Verifying login via {console_url} and {USER_SELF_API_SUFFIX}')
+		info(f'Verifying login via {console_url} and {USER_SELF_API_SUFFIX}')
 		await page.goto(console_url, wait_until='load', timeout=min(timeout_ms, 60_000))
 		try:
 			await page.wait_for_load_state('networkidle', timeout=20_000)
@@ -492,16 +493,16 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 		if is_debug_enabled():
 			user_id = captured_profile.get('id')
 			username = captured_profile.get('username', '')
-			print(f'[INFO] Login verified via {USER_SELF_API_SUFFIX}: id={user_id}, username={username}')
+			info(f'Login verified via {USER_SELF_API_SUFFIX}: id={user_id}, username={username}')
 		else:
-			print('[INFO] Login verified')
+			info('Login verified')
 		return captured_profile
 
 	if CONSOLE_PATH in page.url.lower():
-		print(f'[WARN] Reached {CONSOLE_PATH} but {USER_SELF_API_SUFFIX} returned no user profile')
+		warn(f'Reached {CONSOLE_PATH} but {USER_SELF_API_SUFFIX} returned no user profile')
 	else:
-		debug_print(f'[WARN] Login verification failed: current URL={page.url}')
-		print('[WARN] Login verification failed')
+		debug(f'Login verification failed: current URL={page.url}')
+		warn('Login verification failed')
 	return None
 
 
@@ -635,7 +636,7 @@ async def _log_login_page_state(page: Page) -> None:
 			};
 		}"""
 	)
-	debug_print(f'[INFO] Login page state: {state}')
+	debug(f'Login page state: {state}')
 
 
 async def _open_email_login_form(
@@ -695,7 +696,7 @@ async def _open_email_login_form(
 	if remaining_ms > 0 and await _wait_for_username_input(page, remaining_ms):
 		return
 
-	debug_print(f'[INFO] Login page URL: {page.url}')
+	debug(f'Login page URL: {page.url}')
 	await _log_login_page_state(page)
 	if provider and account_name:
 		await save_login_screenshot(page, provider, account_name, 'email-form-timeout')
@@ -880,7 +881,7 @@ async def _handle_github_login_page(page: Page, timeout_ms: int) -> None:
 		try:
 			locator = page.locator(selector).first
 			if await locator.is_visible():
-				print('[INFO] GitHub authorize page detected, clicking Authorize...')
+				info('GitHub authorize page detected, clicking Authorize...')
 				await _click_locator(locator)
 				try:
 					await page.wait_for_load_state('domcontentloaded', timeout=action_timeout)
@@ -943,12 +944,12 @@ async def _wait_for_oauth_completion(
 			if expected_domain and expected_domain in url and 'github.com' not in url:
 				# Make sure we're not still on the login page
 				if not any(p in url for p in login_paths):
-					print(f'[INFO] OAuth redirect detected: {url}')
+					info(f'OAuth redirect detected: {url}')
 					return candidate
 				# Still on login — keep waiting for redirect to /console or /
 
 			if 'github.com' in url:
-				print(f'[INFO] On GitHub OAuth page: {url[:80]}')
+				info(f'On GitHub OAuth page: {url[:80]}')
 				try:
 					await _handle_github_login_page(candidate, min(timeout_ms, FORM_ACTION_TIMEOUT_MS))
 				except RuntimeError:
@@ -961,7 +962,7 @@ async def _wait_for_oauth_completion(
 			for extra in page.context.pages:
 				if extra not in pages:
 					pages.append(extra)
-					print(f'[INFO] New page detected: {extra.url[:80]}')
+					info(f'New page detected: {extra.url[:80]}')
 		except Exception:  # nosec B110
 			pass
 
@@ -1005,7 +1006,7 @@ async def inject_github_cookies(context: BrowserContext, github_cookies: dict[st
 		raise ValueError('github_cookies is empty after filtering')
 
 	await context.add_cookies(cookie_list)
-	print(f'[INFO] Injected {len(cookie_list)} GitHub session cookie(s)')
+	info(f'Injected {len(cookie_list)} GitHub session cookie(s)')
 
 async def inject_domain_cookies(context: BrowserContext, cookies: dict[str, str], domain: str) -> int:
 	"""把已有站点的 cookies 注入浏览器上下文，返回实际注入的数量。
@@ -1041,10 +1042,10 @@ async def inject_domain_cookies(context: BrowserContext, cookies: dict[str, str]
 	try:
 		await context.add_cookies(cookie_list)  # type: ignore[arg-type]  # dict 字面量等价于 SetCookieParam
 	except Exception as e:
-		print(f'[WARN] Failed to inject cookies for {origin}: {str(e)[:100]}')
+		warn(f'Failed to inject cookies for {origin}: {str(e)[:100]}')
 		return 0
 
-	print(f'[INFO] Injected {len(cookie_list)} site cookie(s) for {origin}')
+	info(f'Injected {len(cookie_list)} site cookie(s) for {origin}')
 	return len(cookie_list)
 
 
@@ -1069,7 +1070,7 @@ async def login_with_github_oauth(
 	Returns the page that landed on the provider domain after OAuth.
 	"""
 	_ = github_cookies  # injected by caller; kept for API compatibility
-	print(f'[INFO] {account_name or "account"}: Starting GitHub OAuth login (cookie injection)...')
+	info(f'{account_name or "account"}: Starting GitHub OAuth login (cookie injection)...')
 
 	oauth_popup: Page | None = None
 	popup_future: asyncio.Future | None = None
@@ -1084,13 +1085,13 @@ async def login_with_github_oauth(
 			await save_login_screenshot(page, provider, account_name, 'github-button-not-found')
 		raise TimeoutError('Cannot find GitHub login button on login page')
 
-	print(f'[INFO] {account_name or "account"}: Clicked GitHub login button, waiting for OAuth...')
+	info(f'{account_name or "account"}: Clicked GitHub login button, waiting for OAuth...')
 
 	# Step 2: Capture popup window if OAuth opens a new tab
 	if popup_future is not None:
 			try:
 				oauth_popup = await popup_future
-				print(f'[INFO] {account_name or "account"}: OAuth opened in popup window')
+				info(f'{account_name or "account"}: OAuth opened in popup window')
 				# Wait for the popup to actually navigate away from about:blank
 				try:
 					await oauth_popup.wait_for_load_state('domcontentloaded', timeout=min(timeout_ms, 30_000))
@@ -1098,7 +1099,7 @@ async def login_with_github_oauth(
 					pass
 				# If popup is still at about:blank after a short wait, the navigation may have failed
 				if oauth_popup.url == 'about:blank':
-					print(f'[WARN] {account_name or "account"}: OAuth popup stuck at about:blank, waiting for navigation...')
+					warn(f'{account_name or "account"}: OAuth popup stuck at about:blank, waiting for navigation...')
 					try:
 						await oauth_popup.wait_for_url(
 							lambda url: url != 'about:blank',
@@ -1153,7 +1154,7 @@ async def login_with_github_oauth(
 			await save_login_screenshot(active_page, provider, account_name, 'oauth-no-session')
 		raise TimeoutError(f'OAuth finished but session cookie was not set. Current URL: {active_page.url}')
 
-	print(f'[SUCCESS] {account_name or "account"}: GitHub OAuth login completed')
+	success(f'{account_name or "account"}: GitHub OAuth login completed')
 	return active_page
 
 
@@ -1263,14 +1264,14 @@ async def check_in_in_browser(
 			},
 		)
 	except Exception as exc:
-		print(f'[FAILED] Browser sign_in fetch error: {str(exc)[:120]}')
+		error(f'Browser sign_in fetch error: {str(exc)[:120]}')
 		return False
 
 	body = result.get('body', '')
 	# 已签到关键词
 	already_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
 	if any(k in body.lower() for k in already_keywords):
-		print('[SUCCESS] Already checked in today')
+		success('Already checked in today')
 		return True
 
 	if 'application/json' in (result.get('contentType') or '').lower():
@@ -1281,10 +1282,10 @@ async def check_in_in_browser(
 		if data.get('ret') == 1 or data.get('code') == 0 or data.get('success'):
 			return True
 		error_msg = data.get('msg', data.get('message', body[:120]))
-		print(f'[FAILED] Sign-in API returned: {error_msg}')
+		error(f'Sign-in API returned: {error_msg}')
 		return False
 
 	if result.get('status') == 200 and 'success' in body.lower():
 		return True
-	print(f'[FAILED] Sign-in returned non-JSON: status={result.get("status")}, body[:120]={body[:120]}')
+	error(f'Sign-in returned non-JSON: status={result.get("status")}, body[:120]={body[:120]}')
 	return False

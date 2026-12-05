@@ -26,6 +26,8 @@ services:
     environment:
       TZ: Asia/Shanghai
       CHECKIN_HEADLESS: "true"
+      # info（默认）/ warn：warn 时只保留告警与失败，减少常驻续期日志
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       CHECKIN_SCREENSHOT_DIR: /app/checkin_screenshots
     volumes:
       # 持久化余额 hash、截图等（账密登录不复用浏览器会话，无需 profile 卷）

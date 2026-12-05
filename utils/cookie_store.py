@@ -13,6 +13,8 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+from utils.logger import warn
+
 DEFAULT_STATE_FILE = 'cookies_state.json'
 
 
@@ -43,10 +45,10 @@ def load_state(path: str | Path | None = None) -> dict:
 		with open(state_path, encoding='utf-8') as f:
 			data = json.load(f)
 	except Exception as e:
-		print(f'[WARN] Failed to read cookie state ({state_path}): {str(e)[:80]}')
+		warn(f'Failed to read cookie state ({state_path}): {str(e)[:80]}')
 		return {}
 	if not isinstance(data, dict):
-		print(f'[WARN] Cookie state file has unexpected format: {state_path}')
+		warn(f'Cookie state file has unexpected format: {state_path}')
 		return {}
 	return data
 
@@ -59,7 +61,7 @@ def save_state(state: dict, path: str | Path | None = None) -> bool:
 		with open(state_path, 'w', encoding='utf-8') as f:
 			json.dump(state, f, ensure_ascii=False, indent=2, sort_keys=True)
 	except Exception as e:
-		print(f'[WARN] Failed to save cookie state ({state_path}): {str(e)[:80]}')
+		warn(f'Failed to save cookie state ({state_path}): {str(e)[:80]}')
 		return False
 	try:
 		os.chmod(state_path, 0o600)

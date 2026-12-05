@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 import httpx
 
+from utils.logger import info
+
 
 class NotificationKit:
 	def __init__(self):
@@ -173,9 +175,9 @@ class NotificationKit:
 		for name, func in notifications:
 			try:
 				func()
-				print(f'[{name}]: Message push successful!')
+				info(f'[{name}]: Message push successful!')
 			except Exception as e:
-				print(f'[{name}]: Message push failed! Reason: {str(e)}')
+				info(f'[{name}]: Message push failed! Reason: {str(e)}')
 
 
 notify = NotificationKit()

@@ -701,6 +701,31 @@ async def _check_in_with_token(
 	return success, user_info_before, user_info_after
 
 
+def _now() -> float:
+	"""当前时间戳（便于测试替换）。"""
+	return time.time()
+
+
+def _format_ts(value: float | None) -> str:
+	"""时间戳转本地时间字符串，缺省时显示占位符。"""
+	if not isinstance(value, (int, float)) or value <= 0:
+		return '-'
+	try:
+		return datetime.fromtimestamp(value).strftime('%Y-%m-%d %H:%M:%S')
+	except (OverflowError, OSError, ValueError):
+		return '-'
+
+
+def _state_entry(state: dict, account_key: str) -> dict:
+	"""取出某账号的状态条目，兼容旧版纯 dict（只有 refresh_token 一个键）。"""
+	entry = state.get(account_key)
+	if isinstance(entry, dict):
+		return entry
+	if isinstance(entry, str) and entry:
+		return {'refresh_token': entry}
+	return {}
+
+
 def _load_refresh_state() -> dict:
 	"""读取 refresh token 状态（站点换发新 cookie 时落盘，下一轮优先复用）。"""
 	path = os.getenv('CHECKIN_REFRESH_STATE_FILE', 'refresh_state.json')
@@ -718,8 +743,11 @@ def _save_refresh_state(state: dict) -> bool:
 		directory = os.path.dirname(path)
 		if directory:
 			os.makedirs(directory, exist_ok=True)
-		with open(path, 'w', encoding='utf-8') as handle:
+		# 先写临时文件再原子替换，避免进程被杀时留下半个 JSON
+		tmp_path = f'{path}.tmp'
+		with open(tmp_path, 'w', encoding='utf-8') as handle:
 			json.dump(state, handle, ensure_ascii=False, indent=2)
+		os.replace(tmp_path, path)
 		return True
 	except Exception as e:
 		warn(f'Failed to save refresh state: {e}')
@@ -744,6 +772,7 @@ def _refresh_once(provider_config, cookie_value: str):
 		with httpx.Client(**client_kwargs) as client:
 			response = client.post(url, headers=headers, json={})
 	except Exception as e:
+		# 0 表示没有拿到 HTTP 状态：网络抖动 / 超时 / DNS，服务端可能已经轮换，但响应丢了
 		return None, None, None, 0, f'请求异常 {str(e)[:60]}'
 
 	if response.status_code != 200:
@@ -774,15 +803,69 @@ def _refresh_once(provider_config, cookie_value: str):
 	return access_token, rotated, expires_at, response.status_code, ''
 
 
+def _mark_refresh_invalid(state: dict, account_key: str) -> None:
+	"""记录「令牌已被服务端判无效」，同一代令牌只在首次记日志，避免每轮刷屏。"""
+	entry = _state_entry(state, account_key)
+	generation = int(entry.get('generation') or 0)
+	if entry.get('invalid_generation') == generation and entry.get('invalid_reported'):
+		return
+	entry['invalid_generation'] = generation
+	entry['invalid_reported'] = True
+	entry['invalid_at'] = _now()
+	# 已经明确失效了，未确认标记不再有意义，否则每轮都会重复提示「上轮未确认」
+	entry.pop('unconfirmed_since', None)
+	entry.pop('unconfirmed_reason', None)
+	entry.pop('unconfirmed_key', None)
+	state[account_key] = entry
+	_save_refresh_state(state)
+	last_ok = _format_ts(entry.get('last_success_at'))
+	error(
+		f'refresh token 已失效（第 {generation} 代，最后一次成功 {last_ok}），'
+		'轮换链已断，必须重新登录站点复制 cookies 更新配置；在此之前不再重复报告',
+		tag='REFRESH',
+	)
+
+
+def _mark_refresh_unconfirmed(state: dict, account_key: str, source: str, message: str) -> None:
+	"""记录「本轮刷新未确认」：网络/5xx 失败，服务端可能已轮换但响应丢失。"""
+	entry = _state_entry(state, account_key)
+	generation = int(entry.get('generation') or 0)
+	key = (generation, source)
+	if entry.get('unconfirmed_key') == repr(key):
+		return
+	entry['unconfirmed_since'] = entry.get('unconfirmed_since') or _now()
+	entry['unconfirmed_reason'] = message
+	entry['unconfirmed_key'] = repr(key)
+	state[account_key] = entry
+	_save_refresh_state(state)
+	warn(
+		f'刷新未确认（第 {generation} 代，来源 {source}）：{message}；'
+		'若下一轮返回 401，说明轮换值已丢失，需要人工更新 refresh_token',
+		tag='REFRESH',
+	)
+
+
 def _refresh_access_token(account_key: str, provider_config, refresh_token: str) -> str | None:
 	"""用登录态 refresh cookie 换取短效 access token（同步，供 asyncio.to_thread 调用）。
 
 	优先用状态文件里最新的（轮换后的）值；一旦失效（401/403）自动回退到配置里的值，
 	避免状态文件里的旧值挡住新配置；成功后把当前可用值写回状态文件。
+
+	对失败做分级处理：
+
+	- 401/403：值被服务端明确判无效，回退下一个来源，全部无效才记为「失效」；
+	- 网络异常/5xx：服务端可能已轮换但响应丢了，旧值仍保留，只标记「未确认」，下轮再试。
 	"""
 	state = _load_refresh_state()
-	entry = state.get(account_key)
-	state_value = entry.get('refresh_token') if isinstance(entry, dict) else None
+	entry = _state_entry(state, account_key)
+	state_value = entry.get('refresh_token')
+	unconfirmed_since = entry.get('unconfirmed_since')
+	if unconfirmed_since:
+		warn(
+			f'上轮刷新未确认（{entry.get("unconfirmed_reason") or "网络异常"}，起始 {_format_ts(unconfirmed_since)}），'
+			'本轮继续用同一令牌试探',
+			tag='REFRESH',
+		)
 
 	candidates: list[tuple[str, str]] = []
 	for value, source in ((state_value, 'state'), (refresh_token, 'config')):
@@ -792,33 +875,51 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 		error('refresh token 为空')
 		return None
 
+	attempts: list[tuple[str, int, str]] = []
 	for value, source in candidates:
 		access_token, rotated, expires_at, status, message = _refresh_once(provider_config, value)
 		if not access_token:
+			attempts.append((source, status, message))
 			if status in (401, 403):
 				warn(f'{source} 中的 refresh token 无效（{message}），尝试下一个来源')
 				continue
-			error(f'refresh 失败: {message}')
+			# 无状态码（网络层失败）或 5xx：服务端可能已轮换，旧值作废但仍保留在 state 里
+			warn(f'{source} 中的 refresh token 刷新未确认（{message}），保留现值待下轮重试')
+			_mark_refresh_unconfirmed(state, account_key, source, message)
 			return None
 
 		if source == 'config' and state_value:
 			info('状态文件里的 refresh token 已失效，已改用配置中的值')
 
 		new_value = rotated or value
-		if new_value != state_value:
-			state[account_key] = {'refresh_token': new_value}
-			state_file = os.getenv('CHECKIN_REFRESH_STATE_FILE')
-			if _save_refresh_state(state):
-				kind = '轮换后的新值' if rotated else '当前可用值'
-				info(f'refresh token 已保存（{kind}）到 {state_file}')
+		entry = _state_entry(state, account_key)
+		generation = int(entry.get('generation') or 0)
+		if rotated and new_value != state_value:
+			generation += 1
+		# 每轮成功都刷新时间戳，便于定位轮换链断在哪一刻
+		entry.update(
+			refresh_token=new_value,
+			generation=generation,
+			last_success_at=_now(),
+			last_access_expires_at=expires_at,
+			consecutive_invalid=0,
+		)
+		entry.pop('unconfirmed_since', None)
+		entry.pop('unconfirmed_reason', None)
+		state[account_key] = entry
+		state_file = os.getenv('CHECKIN_REFRESH_STATE_FILE')
+		if _save_refresh_state(state) and rotated and new_value != state_value:
+			info(f'refresh token 已保存（第 {generation} 代，轮换后的新值）到 {state_file}')
 
 		if expires_at:
-			until = datetime.fromtimestamp(expires_at).strftime('%Y-%m-%d %H:%M:%S')
-			info(f'access token 已刷新，有效期至 {until}')
+			info(f'access token 已刷新，有效期至 {_format_ts(expires_at)}')
 		else:
 			info('access token 已刷新')
 		return access_token
 
+	# 所有来源都被明确判为无效（401/403）：这条轮换链已经断了，需要人工更新
+	if attempts and all(status in (401, 403) for _, status, _ in attempts):
+		_mark_refresh_invalid(state, account_key)
 	return None
 
 
@@ -1133,6 +1234,39 @@ async def main():
 	sys.exit(0 if success_count > 0 else 1)
 
 
+
+def _should_probe_invalid(account_key: str) -> bool:
+	"""已确认失效的账号降频：默认每 1 小时才重试一次，避免高频空打 401。
+
+	可用 CHECKIN_INVALID_RETRY_HOURS 调整（0 表示不降频，每轮都试）。
+	"""
+	try:
+		interval_hours = float(os.getenv('CHECKIN_INVALID_RETRY_HOURS', '1'))
+	except ValueError:
+		interval_hours = 1.0
+	if interval_hours <= 0:
+		return False
+
+	entry = _state_entry(_load_refresh_state(), account_key)
+	if not entry.get('invalid_reported'):
+		return False
+	# 只有同一代仍被判失效才算「已知失效」；用户更新配置后 generation 会随之变化
+	if int(entry.get('invalid_generation') or 0) != int(entry.get('generation') or 0):
+		return False
+
+	invalid_at = entry.get('invalid_at')
+	if not isinstance(invalid_at, (int, float)):
+		return False
+	if _now() - invalid_at >= interval_hours * 3600:
+		# 到了探测时间：清掉标记，让本轮真正试一次
+		state = _load_refresh_state()
+		entry = _state_entry(state, account_key)
+		entry.pop('invalid_reported', None)
+		state[account_key] = entry
+		_save_refresh_state(state)
+		return False
+	return True
+
 async def keepalive_refresh() -> int:
 	"""只给 refresh 类账号续期 access token（保活），不执行签到。
 
@@ -1147,6 +1281,7 @@ async def keepalive_refresh() -> int:
 
 	refreshed = 0
 	failed = 0
+	skipped = 0
 	failed_names: list[str] = []
 	for index, account in enumerate(accounts):
 		account_name = account.get_display_name(index)
@@ -1159,6 +1294,10 @@ async def keepalive_refresh() -> int:
 			failed_names.append(account_name)
 			continue
 		account_key = build_account_key(account.provider, account_name)
+		# 已确认失效的账号降频：避免每轮都去打一个注定 401 的接口
+		if _should_probe_invalid(account_key):
+			skipped += 1
+			continue
 		access_token = await asyncio.to_thread(
 			_refresh_access_token, account_key, provider_config, account.refresh_token
 		)
@@ -1170,14 +1309,17 @@ async def keepalive_refresh() -> int:
 			failed_names.append(account_name)
 			warn(f'{account_name}: 续期失败，请更新 refresh_token', tag='KEEPALIVE')
 
-	if refreshed == 0 and failed == 0:
+	if refreshed == 0 and failed == 0 and skipped == 0:
 		debug('没有 refresh 类账号，跳过', tag='KEEPALIVE')
 	elif failed:
-		error(f'续期失败 {failed} 个（{", ".join(failed_names)}），请更新 refresh_token', tag='KEEPALIVE')
+		# 逐账号告警已发过，这里只留一行汇总，不再重复刷 error
+		warn(f'续期失败 {failed} 个（{", ".join(failed_names)}），请更新 refresh_token', tag='KEEPALIVE')
+	elif skipped:
+		debug(f'续期完成：{refreshed} 个，跳过 {skipped} 个（已失效待更新）', tag='KEEPALIVE')
 	else:
 		info(f'续期完成：{refreshed} 个账号，失败 0 个', tag='KEEPALIVE')
 
-	return 0 if failed == 0 else 1
+	return 0 if failed == 0 and skipped == 0 else 1
 
 
 def acquire_run_lock():

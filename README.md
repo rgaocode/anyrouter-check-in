@@ -328,9 +328,9 @@
 **执行方式**：
 
 - 每轮先 `POST {domain}{refresh_path}`（带 `Cookie: <refresh_cookie_name>=<值>`）换取 access token，再走 token 流程签到；
-- 站点若轮换 refresh cookie，新值会自动写入 `CHECKIN_REFRESH_STATE_FILE`（Docker 部署放在数据卷里），下一轮优先复用；
-- 站点若轮换 refresh cookie，新值会自动写入 `CHECKIN_REFRESH_STATE_FILE`（Docker 部署放在数据卷里），下一轮优先复用，并在状态里记录**代次**与**最后成功时间**；
-- **故障分级**：网络超时/5xx 只标记「刷新未确认」，保留现值等下一轮；401/403 才判为失效。轮换链一旦断掉（服务端已作废旧值、响应又丢了），只能重新复制 cookie 更新配置；
+- 站点若轮换 refresh cookie，新值会写入 `CHECKIN_REFRESH_STATE_FILE`（Docker 部署放在数据卷里），下一轮优先复用，并记录**代次**与**最后成功时间**；
+- **旧值有兜底**：实测同一旧值连续刷新多次仍返回 200（站点不下发即作废），因此会保留「上一代值」，当前值失效时自动回退，避免新值丢失导致整条链失效；
+- **故障分级**：网络超时/5xx 只标记「刷新未确认」，保留现值等下一轮；401/403 才回退下一个来源，全部无效才判失效；
 - 失效后同一个值只报一次 `[REFRESH]` 告警，并按 `CHECKIN_INVALID_RETRY_HOURS`（默认 1 小时）降频探测，不再每轮空打接口；
 - `refresh_path` / `refresh_cookie_name` 可按站点自定义，默认值就是上面示例。
 

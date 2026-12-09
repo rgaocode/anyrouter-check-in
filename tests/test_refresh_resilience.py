@@ -378,3 +378,94 @@ def test_refresh_request_sends_origin_and_referer(tmp_path, monkeypatch):
 
 	assert seen.get('Origin') == 'https://newsite.example.com'
 	assert seen.get('Referer') == 'https://newsite.example.com/console'
+
+
+def _origin_forbidden(headers):
+	return _FakeResponse(
+		403,
+		{'message': '请求来源校验失败，请从本站页面重试', 'success': False, 'code': 'AUTH_ORIGIN_FORBIDDEN'},
+	)
+
+
+def test_classify_refresh_error():
+	assert checkin._classify_refresh_error(403, 'AUTH_ORIGIN_FORBIDDEN') == 'origin'
+	assert checkin._classify_refresh_error(403, '') == 'invalid'
+	assert checkin._classify_refresh_error(401, 'AUTH_UNAUTHORIZED') == 'invalid'
+	assert checkin._classify_refresh_error(0, '') == 'transient'
+	assert checkin._classify_refresh_error(522, '') == 'transient'
+	assert checkin._classify_refresh_error(500, '') == 'transient'
+
+
+def test_extract_error_reads_code_and_message():
+	resp = _FakeResponse(403, {'code': 'AUTH_ORIGIN_FORBIDDEN', 'message': '来源校验失败'})
+	code, message = checkin._extract_error(resp)
+	assert code == 'AUTH_ORIGIN_FORBIDDEN'
+	assert '来源校验失败' in message
+
+
+def test_extract_error_falls_back_when_not_json():
+	class NotJson:
+		status_code = 522
+
+		def json(self):
+			raise ValueError('not json')
+
+	code, message = checkin._extract_error(NotJson())
+	assert code == ''
+	assert message == 'HTTP 522'
+
+
+def test_origin_forbidden_is_reported_as_origin_not_invalid(tmp_path, monkeypatch):
+	"""来源校验失败与令牌无关：不能标记令牌失效，否则会误导用户去换 token。"""
+	state_file = _state_file(tmp_path, monkeypatch, {'newsite:a': {'refresh_token': 'g1', 'generation': 2}})
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(_origin_forbidden))
+
+	assert checkin._refresh_access_token('newsite:a', _provider(), 'cfg') is None
+
+	entry = _read(state_file)['newsite:a']
+	assert entry.get('origin_blocked_message'), '应记录来源被拒'
+	assert 'invalid_reported' not in entry, '不应标记令牌失效'
+	assert 'unconfirmed_since' not in entry, '也不是未确认（重试无用）'
+	assert entry['refresh_token'] == 'g1', '令牌应保持原样'
+
+
+def test_origin_blocked_is_not_repeated(tmp_path, monkeypatch):
+	"""同一提示只记一次，避免每 15 分钟刷一遍。"""
+	state_file = _state_file(tmp_path, monkeypatch)
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(_origin_forbidden))
+
+	checkin._refresh_access_token('newsite:a', _provider(), 'cfg')
+	first = _read(state_file)['newsite:a']['origin_blocked_at']
+	checkin._refresh_access_token('newsite:a', _provider(), 'cfg')
+
+	assert _read(state_file)['newsite:a']['origin_blocked_at'] == first
+
+
+def test_success_clears_origin_blocked_flag(tmp_path, monkeypatch):
+	state_file = _state_file(
+		tmp_path,
+		monkeypatch,
+		{'newsite:a': {'refresh_token': 'g1', 'generation': 1, 'origin_blocked_message': 'old', 'origin_blocked_at': 1.0}},
+	)
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(_ok(rotated='g2')))
+
+	checkin._refresh_access_token('newsite:a', _provider(), 'cfg')
+
+	entry = _read(state_file)['newsite:a']
+	assert 'origin_blocked_message' not in entry
+	assert entry['refresh_token'] == 'g2'
+
+
+def test_plain_403_without_code_is_still_invalid(tmp_path, monkeypatch):
+	"""没有业务错误码的 403 仍按令牌无效处理，避免漏判。"""
+	state_file = _state_file(tmp_path, monkeypatch)
+
+	def handler(headers):
+		return _FakeResponse(403, {'success': False, 'message': 'Forbidden'})
+
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(handler))
+	assert checkin._refresh_access_token('newsite:a', _provider(), 'cfg') is None
+
+	entry = _read(state_file)['newsite:a']
+	assert entry.get('invalid_reported') is True
+	assert 'origin_blocked_message' not in entry

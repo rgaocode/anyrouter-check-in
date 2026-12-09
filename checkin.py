@@ -781,8 +781,45 @@ def _demote_candidate(entry: dict, value: str, source: str) -> None:
 		entry.pop('previous_refresh_token', None)
 
 
+
+# 站点用业务错误码区分失败原因，比 HTTP 状态码精确：来源校验失败发生在令牌校验之前，
+# 换令牌、等重试都不会好，必须调整请求头或跟进站点接口变更。
+_ORIGIN_ERROR_CODES = frozenset({'AUTH_ORIGIN_FORBIDDEN'})
+
+
+def _extract_error(response) -> tuple[str, str]:
+	"""从失败响应里取业务错误码与提示；不是 JSON 时退回 HTTP 状态。"""
+	message = f'HTTP {response.status_code}'
+	try:
+		payload = response.json()
+	except Exception:
+		return '', message
+	if not isinstance(payload, dict):
+		return '', message
+	code = str(payload.get('code') or '')
+	detail = payload.get('message')
+	if not detail and isinstance(payload.get('error'), dict):
+		detail = payload['error'].get('message')
+	if detail:
+		message = f'{message} {detail}'
+	return code, message
+
+
+def _classify_refresh_error(status_code: int, code: str) -> str:
+	"""归类刷新失败：origin=来源被拒，invalid=令牌无效，transient=可重试。"""
+	if code in _ORIGIN_ERROR_CODES:
+		return 'origin'
+	if status_code in (401, 403):
+		return 'invalid'
+	return 'transient'
+
+
 def _refresh_once(provider_config, cookie_value: str):
-	"""单次刷新尝试。返回 (access_token, rotated, expires_at, status_code, message)。"""
+	"""单次刷新尝试。
+
+	返回 (access_token, rotated, expires_at, status_code, message, error_code)；
+	error_code 是站点返回的业务错误码，取不到时为空串。
+	"""
 	url = f'{provider_config.domain}{provider_config.refresh_path}'
 	# 部分站点（如 pinche）会校验请求来源，缺 Origin/Referer 直接返回
 	# 403 AUTH_ORIGIN_FORBIDDEN，令牌本身有效也换不到 access token。
@@ -804,20 +841,21 @@ def _refresh_once(provider_config, cookie_value: str):
 			response = client.post(url, headers=headers, json={})
 	except Exception as e:
 		# 0 表示没有拿到 HTTP 状态：网络抖动 / 超时 / DNS，服务端可能已经轮换，但响应丢了
-		return None, None, None, 0, f'请求异常 {str(e)[:60]}'
+		return None, None, None, 0, f'请求异常 {str(e)[:60]}', ''
 
 	if response.status_code != 200:
-		return None, None, None, response.status_code, f'HTTP {response.status_code}'
+		code, message = _extract_error(response)
+		return None, None, None, response.status_code, message, code
 
 	try:
 		payload = response.json()
 	except Exception:
-		return None, None, None, response.status_code, '返回非 JSON'
+		return None, None, None, response.status_code, '返回非 JSON', ''
 
 	data = payload.get('data') or {}
 	access_token = data.get('access_token')
 	if not payload.get('success') or not isinstance(access_token, str) or not access_token:
-		return None, None, None, response.status_code, str(payload.get('message') or '未返回 access_token')
+		return None, None, None, response.status_code, str(payload.get('message') or '未返回 access_token'), ''
 
 	rotated = None
 	for raw in response.headers.get_list('set-cookie'):
@@ -831,7 +869,24 @@ def _refresh_once(provider_config, cookie_value: str):
 	expires_at = data.get('access_expires_at')
 	if not isinstance(expires_at, int | float):
 		expires_at = None
-	return access_token, rotated, expires_at, response.status_code, ''
+	return access_token, rotated, expires_at, response.status_code, '', ''
+
+
+def _mark_refresh_origin_blocked(state: dict, account_key: str, message: str) -> None:
+	"""记录「站点拒绝请求来源」：与令牌无关，同一提示只报一次，避免每轮刷屏。"""
+	entry = _state_entry(state, account_key)
+	if entry.get('origin_blocked_message') == message:
+		return
+	entry['origin_blocked_message'] = message
+	entry['origin_blocked_at'] = _now()
+	state[account_key] = entry
+	_save_refresh_state(state)
+	error(
+		f'站点拒绝请求来源（{message}）：这不是令牌失效，换令牌或等待重试都不会恢复。'
+		'请确认 provider 的 domain 与站点一致（Origin/Referer 由此生成），'
+		'或站点已调整接口校验规则需要同步跟进',
+		tag='REFRESH',
+	)
 
 
 def _mark_refresh_invalid(state: dict, account_key: str) -> None:
@@ -903,12 +958,17 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 		error('refresh token 为空')
 		return None
 
-	attempts: list[tuple[str, int, str]] = []
+	attempts: list[tuple[str, int, str, str]] = []
 	for value, source in candidates:
-		access_token, rotated, expires_at, status, message = _refresh_once(provider_config, value)
+		access_token, rotated, expires_at, status, message, error_code = _refresh_once(provider_config, value)
 		if not access_token:
-			attempts.append((source, status, message))
-			if status in (401, 403):
+			reason = _classify_refresh_error(status, error_code)
+			attempts.append((source, status, message, reason))
+			if reason == 'origin':
+				# 来源校验发生在令牌校验之前：换来源、等下一轮都不会好，直接给出明确原因
+				_mark_refresh_origin_blocked(state, account_key, message)
+				return None
+			if reason == 'invalid':
 				warn(f'{source} 中的 refresh token 无效（{message}），尝试下一个来源')
 				_demote_candidate(entry, value, source)
 				continue
@@ -944,13 +1004,13 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 		entry.pop('unconfirmed_since', None)
 		entry.pop('unconfirmed_reason', None)
 		entry.pop('unconfirmed_key', None)
+		# 成功即说明来源校验已通过，清掉之前的拦截标记
+		entry.pop('origin_blocked_message', None)
+		entry.pop('origin_blocked_at', None)
 		state[account_key] = entry
 		state_file = os.getenv('CHECKIN_REFRESH_STATE_FILE')
 		if _save_refresh_state(state) and rotated and new_value != state_value:
 			info(f'refresh token 已保存（第 {generation} 代，轮换后的新值；上一代已留作兜底）到 {state_file}')
-		state_file = os.getenv('CHECKIN_REFRESH_STATE_FILE')
-		if _save_refresh_state(state) and rotated and new_value != state_value:
-			info(f'refresh token 已保存（第 {generation} 代，轮换后的新值）到 {state_file}')
 
 		if expires_at:
 			info(f'access token 已刷新，有效期至 {_format_ts(expires_at)}')
@@ -958,8 +1018,8 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 			info('access token 已刷新')
 		return access_token
 
-	# 所有来源都被明确判为无效（401/403）：这条轮换链已经断了，需要人工更新
-	if attempts and all(status in (401, 403) for _, status, _ in attempts):
+	# 所有来源都被明确判为无效（401/403，且不是来源校验失败）：轮换链已断，需要人工更新
+	if attempts and all(reason == 'invalid' for *_, reason in attempts):
 		_mark_refresh_invalid(state, account_key)
 	return None
 

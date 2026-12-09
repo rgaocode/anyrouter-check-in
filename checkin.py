@@ -754,13 +754,44 @@ def _save_refresh_state(state: dict) -> bool:
 		return False
 
 
+def _ordered_candidates(entry: dict, refresh_token: str) -> list[tuple[str, str]]:
+	"""按可信度排出候选值：当前值 → 上一代值 → 配置值。
+
+	站点并非「用一次就作废」——实测同一个旧值连续刷新 4 次仍全部 200，
+	所以上一代值往往依然可用。把它当作兜底来源，可以在新值丢失时避免整条链失效。
+	"""
+	candidates: list[tuple[str, str]] = []
+	for value, source in (
+		(entry.get('refresh_token'), 'state'),
+		(entry.get('previous_refresh_token'), 'state-prev'),
+		(refresh_token, 'config'),
+	):
+		if value and all(value != item[0] for item in candidates):
+			candidates.append((value, source))
+	return candidates
+
+
+def _demote_candidate(entry: dict, value: str, source: str) -> None:
+	"""某个来源被判无效时：若它是当前值，就把上一代提升为当前值，避免继续用它。"""
+	if source != 'state':
+		return
+	previous = entry.get('previous_refresh_token')
+	if previous and previous != value:
+		entry['refresh_token'] = previous
+		entry.pop('previous_refresh_token', None)
+
+
 def _refresh_once(provider_config, cookie_value: str):
 	"""单次刷新尝试。返回 (access_token, rotated, expires_at, status_code, message)。"""
 	url = f'{provider_config.domain}{provider_config.refresh_path}'
+	# 部分站点（如 pinche）会校验请求来源，缺 Origin/Referer 直接返回
+	# 403 AUTH_ORIGIN_FORBIDDEN，令牌本身有效也换不到 access token。
 	headers = {
 		'Cookie': f'{provider_config.refresh_cookie_name}={cookie_value}',
 		'Content-Type': 'application/json',
-		'Accept': 'application/json',
+		'Accept': 'application/json, text/plain, */*',
+		'Origin': provider_config.domain,
+		'Referer': f'{provider_config.domain}/console',
 		'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
 	}
 	client_kwargs: dict = {'timeout': 30.0}
@@ -867,10 +898,7 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 			tag='REFRESH',
 		)
 
-	candidates: list[tuple[str, str]] = []
-	for value, source in ((state_value, 'state'), (refresh_token, 'config')):
-		if value and all(value != item[0] for item in candidates):
-			candidates.append((value, source))
+	candidates = _ordered_candidates(entry, refresh_token)
 	if not candidates:
 		error('refresh token 为空')
 		return None
@@ -882,6 +910,7 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 			attempts.append((source, status, message))
 			if status in (401, 403):
 				warn(f'{source} 中的 refresh token 无效（{message}），尝试下一个来源')
+				_demote_candidate(entry, value, source)
 				continue
 			# 无状态码（网络层失败）或 5xx：服务端可能已轮换，旧值作废但仍保留在 state 里
 			warn(f'{source} 中的 refresh token 刷新未确认（{message}），保留现值待下轮重试')
@@ -894,8 +923,12 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 		new_value = rotated or value
 		entry = _state_entry(state, account_key)
 		generation = int(entry.get('generation') or 0)
-		if rotated and new_value != state_value:
+		previous = entry.get('previous_refresh_token')
+		if rotated and new_value != entry.get('refresh_token'):
 			generation += 1
+			# 站点不会「用一次就作废」旧值（实测可连续复用），保留上一代作为兜底来源：
+			# 万一新值在某次响应里丢失，下一轮还能退回上一代继续刷新。
+			previous = entry.get('refresh_token') or previous
 		# 每轮成功都刷新时间戳，便于定位轮换链断在哪一刻
 		entry.update(
 			refresh_token=new_value,
@@ -904,9 +937,17 @@ def _refresh_access_token(account_key: str, provider_config, refresh_token: str)
 			last_access_expires_at=expires_at,
 			consecutive_invalid=0,
 		)
+		if previous and previous != new_value:
+			entry['previous_refresh_token'] = previous
+		else:
+			entry.pop('previous_refresh_token', None)
 		entry.pop('unconfirmed_since', None)
 		entry.pop('unconfirmed_reason', None)
+		entry.pop('unconfirmed_key', None)
 		state[account_key] = entry
+		state_file = os.getenv('CHECKIN_REFRESH_STATE_FILE')
+		if _save_refresh_state(state) and rotated and new_value != state_value:
+			info(f'refresh token 已保存（第 {generation} 代，轮换后的新值；上一代已留作兜底）到 {state_file}')
 		state_file = os.getenv('CHECKIN_REFRESH_STATE_FILE')
 		if _save_refresh_state(state) and rotated and new_value != state_value:
 			info(f'refresh token 已保存（第 {generation} 代，轮换后的新值）到 {state_file}')

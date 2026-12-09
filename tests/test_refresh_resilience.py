@@ -287,3 +287,94 @@ def test_known_invalid_without_generation_field_is_still_throttled(tmp_path, mon
 	monkeypatch.setattr(checkin, '_now', lambda: now + 60)
 
 	assert checkin._should_probe_invalid('newsite:a') is True
+
+
+def test_rotation_keeps_previous_generation_as_fallback(tmp_path, monkeypatch):
+	"""轮换时保留上一代值：站点实测旧值不会立即作废，可作兜底来源。"""
+	state_file = _state_file(tmp_path, monkeypatch, {'newsite:a': {'refresh_token': 'gen1', 'generation': 1}})
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(_ok(rotated='gen2')))
+
+	checkin._refresh_access_token('newsite:a', _provider(), 'config-old')
+
+	entry = _read(state_file)['newsite:a']
+	assert entry['refresh_token'] == 'gen2'
+	assert entry['previous_refresh_token'] == 'gen1'
+	assert entry['generation'] == 2
+
+
+def test_falls_back_to_previous_generation_when_current_rejected(tmp_path, monkeypatch):
+	"""当前值被判 401 时，应自动退到上一代值，而不是直接判定整条链失效。"""
+	state_file = _state_file(
+		tmp_path,
+		monkeypatch,
+		{'newsite:a': {'refresh_token': 'dead', 'previous_refresh_token': 'alive', 'generation': 3}},
+	)
+
+	def handler(headers):
+		cookie = headers.get('Cookie', '')
+		if 'dead' in cookie:
+			return _unauthorized(headers)
+		return _FakeResponse(
+			200,
+			{'success': True, 'data': {'access_token': 'jwt'}},
+			[('set-cookie', 'new_api_refresh=gen4; Path=/')],
+		)
+
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(handler))
+
+	assert checkin._refresh_access_token('newsite:a', _provider(), 'config-old') == 'jwt'
+
+	entry = _read(state_file)['newsite:a']
+	assert entry['refresh_token'] == 'gen4'
+	assert entry['generation'] == 4
+	assert 'invalid_reported' not in entry
+
+
+def test_all_generations_rejected_marks_invalid(tmp_path, monkeypatch):
+	"""当前值、上一代、配置全部 401 时，才判定失效。"""
+	state_file = _state_file(
+		tmp_path,
+		monkeypatch,
+		{'newsite:a': {'refresh_token': 'dead1', 'previous_refresh_token': 'dead2', 'generation': 2}},
+	)
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(_unauthorized))
+
+	assert checkin._refresh_access_token('newsite:a', _provider(), 'dead3') is None
+
+	entry = _read(state_file)['newsite:a']
+	assert entry['invalid_reported'] is True
+
+
+def test_ordered_candidates_dedupes_and_orders(tmp_path, monkeypatch):
+	"""候选顺序：当前值 → 上一代 → 配置；重复值只保留一份。"""
+	_state_file(tmp_path, monkeypatch)
+
+	ordered = checkin._ordered_candidates(
+		{'refresh_token': 'cur', 'previous_refresh_token': 'prev'},
+		'cfg',
+	)
+	assert [value for value, _ in ordered] == ['cur', 'prev', 'cfg']
+
+	# 配置值与当前值相同时不应重复
+	ordered_same = checkin._ordered_candidates({'refresh_token': 'cur'}, 'cur')
+	assert [value for value, _ in ordered_same] == ['cur']
+
+
+def test_refresh_request_sends_origin_and_referer(tmp_path, monkeypatch):
+	"""站点会校验请求来源：缺 Origin/Referer 会返回 403 AUTH_ORIGIN_FORBIDDEN。"""
+	_state_file(tmp_path, monkeypatch)
+	seen = {}
+
+	def handler(headers):
+		seen.update(headers)
+		return _FakeResponse(
+			200,
+			{'success': True, 'data': {'access_token': 'jwt'}},
+			[('set-cookie', 'new_api_refresh=r1; Path=/')],
+		)
+
+	monkeypatch.setattr(checkin.httpx, 'Client', _client_factory(handler))
+	checkin._refresh_access_token('newsite:a', _provider(), 'tok')
+
+	assert seen.get('Origin') == 'https://newsite.example.com'
+	assert seen.get('Referer') == 'https://newsite.example.com/console'

@@ -2,7 +2,7 @@
 # ============================================================================
 # AnyRouter Check-In — Docker Entrypoint
 # ============================================================================
-# 以定时循环方式运行签到脚本。默认每 6 小时执行一轮。
+# 以定时循环方式运行签到脚本。默认每 10 小时执行一轮。
 # 环境变量 CHECKIN_INTERVAL 控制间隔（单位：小时）。
 # 传递 once 参数执行单轮后退出（docker compose run checkin once）。
 # ============================================================================
@@ -10,7 +10,7 @@
 set -euo pipefail
 
 # ── 配置 ──────────────────────────────────────────────────────────────
-INTERVAL_HOURS="${CHECKIN_INTERVAL:-6}"
+INTERVAL_HOURS="${CHECKIN_INTERVAL:-10}"
 DATA_DIR="/app/checkin_data"
 # 需要跨容器重启保留的状态文件（会链接到持久化卷）
 PERSIST_FILES=("balance_hash.txt" "cookies_state.json" "refresh_state.json")

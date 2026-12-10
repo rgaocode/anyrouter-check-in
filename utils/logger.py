@@ -3,15 +3,19 @@
 - 时间戳格式与 ``docker-entrypoint.sh`` 保持一致（``YYYY-MM-DD HH:MM:SS``），容器日志里方便对时；
 - 级别顺序 ``debug < info(=success/step) < warn < error``，默认 ``info``；
 - ``LOG_LEVEL=debug`` 或 ``DEBUG_MODE=true`` 时输出全部细节；
-- ``LOG_LEVEL=warn`` 可只看告警与失败，适合常驻的保活/续期场景。
+- ``site_scope('站点名')`` 可在 with 块内给日志加 ``[站点名]`` 前缀，区分多站点来源。
 """
 
-from __future__ import annotations
-
+import contextlib
+import contextvars
 import os
 from datetime import datetime
 
 _TIMESTAMP_FORMAT = '%Y-%m-%d %H:%M:%S'
+
+# 当前日志所属站点：由 site_scope() 设置，输出时作为 `[站点]` 前缀，
+# 多站点混跑时一眼能看出每条日志来自哪个站点的账号批次。
+_SITE: contextvars.ContextVar[str] = contextvars.ContextVar('log_site', default='')
 
 # 级别 -> 过滤权重（越大越重要）
 _RANKS = {'debug': 10, 'info': 20, 'success': 20, 'step': 20, 'warn': 30, 'error': 40}
@@ -65,9 +69,29 @@ def log(message: object = '', level: str = 'info', tag: str = '') -> None:
 	# 跳过前导空行，保证时间戳始终落在第一行有内容的文本上
 	while lines and not lines[0].strip():
 		lines.pop(0)
-	print(f'{stamp} [{label}] {lines[0]}', flush=True)
+	site = _SITE.get()
+	prefix = f'[{site}] ' if site else ''
+	print(f'{stamp} [{label}] {prefix}{lines[0]}', flush=True)
 	for line in lines[1:]:
 		print(line, flush=True)
+
+
+@contextlib.contextmanager
+def site_scope(site: str):
+	"""在 with 块内给所有日志加 `[站点]` 前缀，块结束后自动恢复。
+
+	``asyncio.to_thread`` 会复制当前上下文，因此线程内打出的日志同样带前缀。
+	"""
+	token = _SITE.set((site or '').strip())
+	try:
+		yield
+	finally:
+		_SITE.reset(token)
+
+
+def current_site() -> str:
+	"""当前生效的站点名，未设置时返回空串。"""
+	return _SITE.get()
 
 
 def debug(message: object = '', tag: str = '') -> None:

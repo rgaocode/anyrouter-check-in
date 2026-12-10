@@ -47,7 +47,7 @@ from utils.cookie_store import build_account_key, resolve_cookies, update_cookie
 from utils.cookie_store import load_state as load_cookie_state
 from utils.cookie_store import save_state as save_cookie_state
 from utils.debug import is_debug_enabled
-from utils.logger import debug, error, info, step, success, warn
+from utils.logger import debug, error, info, site_scope, step, success, warn
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
 
@@ -535,6 +535,68 @@ def format_check_in_notification(detail: dict) -> str:
 
 	return '\n'.join(lines)
 
+
+def group_accounts_by_provider(
+	accounts: list[AccountConfig],
+) -> list[tuple[str, list[tuple[int, AccountConfig]]]]:
+	"""按站点分组账号：同一站点的账号排在同一批连续处理。
+
+	分组保持配置文件里的首次出现顺序，组内也保持原顺序，避免打乱用户预期。
+	返回 ``[(站点名, [(原始索引, 账号), ...]), ...]``。
+	"""
+	groups: dict[str, list[tuple[int, AccountConfig]]] = {}
+	for index, account in enumerate(accounts):
+		groups.setdefault(account.provider or 'anyrouter', []).append((index, account))
+	return list(groups.items())
+
+
+def _format_money(value: float | None) -> str:
+	"""额度统一格式化成两位小数的美元金额，缺失时返回占位符。"""
+	if not isinstance(value, (int, float)):
+		return '-'
+	return f'${value:.2f}'
+
+
+def format_account_summary(
+	site: str,
+	account_name: str,
+	account_ok: bool,
+	before: dict | None,
+	after: dict | None,
+) -> str:
+	"""单账号结果行：站点 / 账号 / 签到前后额度，一行即可看出这轮结果。
+
+	示例：``站点：pinche 账号：哈哈哈 签到前额度：$1.23 签到后额度：$1.73
+	累计消耗额度：$4.56 本次签到额度：+$0.50``
+	"""
+	parts = [f'站点：{site}', f'账号：{account_name}']
+	before_ok = bool(before and before.get('success'))
+	after_ok = bool(after and after.get('success'))
+	if not after_ok:
+		parts.append('结果：失败（未取到账号额度，请检查令牌/网络）')
+		return ' '.join(parts)
+
+	after_quota = after['quota']
+	after_used = after['used_quota']
+	if not account_ok:
+		parts.append('结果：失败')
+	parts.append(f'签到前额度：{_format_money(before["quota"]) if before_ok else "-"}')
+	parts.append(f'签到后额度：{_format_money(after_quota)}')
+
+	used_text = f'累计消耗额度：{_format_money(after_used)}'
+	reward_text = '本次签到额度：-'
+	if before_ok:
+		before_used = before['used_quota']
+		usage_increase = after_used - before_used
+		if usage_increase > 0:
+			used_text += f'（本轮 +{_format_money(usage_increase)}）'
+		reward = (after_quota + after_used) - (before['quota'] + before_used)
+		sign = '+' if reward >= 0 else '-'
+		reward_text = f'本次签到额度：{sign}{_format_money(abs(reward))}'
+		if reward == 0 and account_ok:
+			reward_text += '（今日已签到）'
+	parts.extend([used_text, reward_text])
+	return ' '.join(parts)
 
 async def _check_in_with_password(
 	account: AccountConfig,
@@ -1210,66 +1272,95 @@ async def main():
 	need_notify = False
 	balance_changed = False
 
-	for i, account in enumerate(accounts):
-		account_key = f'account_{i + 1}'
-		try:
-			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
-			if success:
-				success_count += 1
+	account_groups = group_accounts_by_provider(accounts)
+	info(
+		'站点分组：' + ', '.join(f'{site}×{len(group)}' for site, group in account_groups),
+		tag='GROUP',
+	)
 
-			should_notify_this_account = False
-
-			if not success:
-				should_notify_this_account = True
-				need_notify = True
+	for site, group in account_groups:
+		provider_config = app_config.get_provider(site)
+		domain = provider_config.domain if provider_config else '未配置'
+		with site_scope(site):
+			step(f'===== 站点 {site}（{domain}）本批 {len(group)} 个账号 =====')
+			site_success = 0
+			for i, account in group:
+				account_key = f'account_{i + 1}'
 				account_name = account.get_display_name(i)
-				info(f'{account_name} failed, will send notification', tag='NOTIFY')
+				try:
+					account_ok, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+					if account_ok:
+						success_count += 1
+						site_success += 1
 
-			if user_info_after and user_info_after.get('success'):
-				current_quota = user_info_after['quota']
-				current_used = user_info_after['used_quota']
-				current_balances[account_key] = {'quota': current_quota, 'used': current_used}
+					should_notify_this_account = False
 
-				if user_info_before and user_info_before.get('success'):
-					before_quota = user_info_before['quota']
-					before_used = user_info_before['used_quota']
-					after_quota = user_info_after['quota']
-					after_used = user_info_after['used_quota']
+					if not account_ok:
+						should_notify_this_account = True
+						need_notify = True
+						info(f'{account_name} failed, will send notification', tag='NOTIFY')
 
-					total_before = before_quota + before_used
-					total_after = after_quota + after_used
+					if user_info_after and user_info_after.get('success'):
+						current_quota = user_info_after['quota']
+						current_used = user_info_after['used_quota']
+						current_balances[account_key] = {'quota': current_quota, 'used': current_used}
 
-					check_in_reward = total_after - total_before
-					usage_increase = after_used - before_used
-					balance_change = after_quota - before_quota
+						if user_info_before and user_info_before.get('success'):
+							before_quota = user_info_before['quota']
+							before_used = user_info_before['used_quota']
+							after_quota = user_info_after['quota']
+							after_used = user_info_after['used_quota']
 
-					account_check_in_details[account_key] = {
-						'name': account.get_display_name(i),
-						'before_quota': before_quota,
-						'before_used': before_used,
-						'after_quota': after_quota,
-						'after_used': after_used,
-						'check_in_reward': check_in_reward,
-						'usage_increase': usage_increase,
-						'balance_change': balance_change,
-						'success': success,
-					}
+							total_before = before_quota + before_used
+							total_after = after_quota + after_used
 
-			if should_notify_this_account:
-				account_name = account.get_display_name(i)
-				status = '[SUCCESS]' if success else '[FAIL]'
-				account_result = f'{status} {account_name}'
-				if user_info_after and user_info_after.get('success'):
-					account_result += f'\n{user_info_after["display"]}'
-				elif user_info_after:
-					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
-				notification_content.append(account_result)
+							check_in_reward = total_after - total_before
+							usage_increase = after_used - before_used
+							balance_change = after_quota - before_quota
 
-		except Exception as e:
-			account_name = account.get_display_name(i)
-			error(f'{account_name} processing exception: {e}')
-			need_notify = True
-			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
+							account_check_in_details[account_key] = {
+								'name': account_name,
+								'before_quota': before_quota,
+								'before_used': before_used,
+								'after_quota': after_quota,
+								'after_used': after_used,
+								'check_in_reward': check_in_reward,
+								'usage_increase': usage_increase,
+								'balance_change': balance_change,
+								'success': account_ok,
+							}
+
+					# 每个账号固定输出一行结果，方便按站点/账号 grep
+					account_summary = format_account_summary(
+						site,
+						account_name,
+						account_ok,
+						user_info_before,
+						user_info_after,
+					)
+					if account_ok:
+						success(account_summary)
+					else:
+						error(account_summary)
+
+					if should_notify_this_account:
+						status = '[SUCCESS]' if account_ok else '[FAIL]'
+						account_result = f'{status} {account_name}'
+						if user_info_after and user_info_after.get('success'):
+							account_result += f'\n{user_info_after["display"]}'
+						elif user_info_after:
+							account_result += f'\n{user_info_after.get("error", "Unknown error")}'
+						notification_content.append(account_result)
+
+				except Exception as e:
+					error(f'{account_name} processing exception: {e}')
+					error(format_account_summary(site, account_name, False, None, None))
+					need_notify = True
+					notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
+
+			info(f'站点 {site} 本批完成：{site_success}/{len(group)} 成功', tag='GROUP')
+	info(f'本轮汇总：{success_count}/{total_count} 成功', tag='STATS')
+
 
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	if current_balance_hash:

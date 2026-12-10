@@ -126,7 +126,7 @@
 
 ## 执行时间
 
-- 脚本每 6 小时执行一次（1. action 无法准确触发，基本延时 1~1.5h；2. 目前观测到 anyrouter 的签到是每 24h 而不是零点就可签到）
+- 脚本每 10 小时执行一次（1. action 无法准确触发，基本延时 1~1.5h；2. 目前观测到 anyrouter 的签到是每 24h 而不是零点就可签到）
 - 你也可以随时手动触发签到
 
 ## 注意事项
@@ -515,7 +515,7 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 | 文件 | 说明 |
 |------|------|
 | `Dockerfile` | 镜像构建（Python 3.11 + CloakBrowser 无头浏览器） |
-| `docker-compose.yml` | 一键编排，内置定时循环（默认每 6 小时） |
+| `docker-compose.yml` | 一键编排，内置定时循环（默认每 10 小时） |
 | `docker-entrypoint.sh` | 容器入口：初始化持久卷 + 定时签到循环 |
 | `.env.docker.example` | Docker 环境变量模板 |
 | `deploy.sh` | 一键部署到远程服务器（SSH + rsync/tar） |
@@ -540,7 +540,7 @@ docker compose run --rm checkin once
 docker compose down
 ```
 
-- 容器启动后自动每 6 小时执行一轮签到（可用环境变量 `CHECKIN_INTERVAL` 调整，单位小时）
+- 容器启动后自动每 10 小时执行一轮签到（可用环境变量 `CHECKIN_INTERVAL` 调整，单位小时）
 - 余额 hash、浏览器配置、登录截图均通过命名卷持久化，容器重建不丢失
 - 账号配置通过 `.env` 文件的 `ANYROUTER_ACCOUNTS` 传入，与 GitHub Actions 方式一致
 

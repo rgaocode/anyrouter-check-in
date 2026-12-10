@@ -6,7 +6,7 @@
 #   2. docker compose up -d --build
 #   3. docker compose logs -f        查看日志
 #
-# 如需自定义签到间隔（默认 6h），在 .env 中设置 CHECKIN_INTERVAL=1 等
+# 如需自定义签到间隔（默认 10h），在 .env 中设置 CHECKIN_INTERVAL=6 等
 # ============================================================================
 
 x-logging: &default-logging

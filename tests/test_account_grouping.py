@@ -5,7 +5,7 @@ from pathlib import Path
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
-from checkin import format_account_summary, group_accounts_by_provider
+from checkin import format_account_summary, format_site_report, group_accounts_by_provider
 from utils import logger
 from utils.config import AccountConfig
 
@@ -85,6 +85,22 @@ def test_format_account_summary_mentions_auth_method_without_quota():
 
 	assert line.endswith('结果：失败（未取到账号额度，认证方式 refresh，请检查凭据/网络）')
 
+def test_format_account_summary_can_omit_site():
+	line = format_account_summary('pinche', '养花花', True, _info(1.0, 4.0), _info(1.5, 4.0), include_site=False)
+
+	assert line.startswith('账号：养花花 签到前额度：$1.00')
+
+
+def test_format_site_report_groups_account_lines():
+	report = format_site_report('pinche', 1, 3, ['账号：养花花 本次签到额度：+$0.00', '账号：哈哈哈 结果：失败'])
+
+	assert report == (
+		'站点：pinche 本批 1/3 成功\n'
+		'  账号：养花花 本次签到额度：+$0.00\n'
+		'  账号：哈哈哈 结果：失败'
+	)
+
+
 def test_site_scope_prefixes_and_restores(capsys):
 	logger.info('before')
 	with logger.site_scope('pinche'):
@@ -101,7 +117,6 @@ def test_site_scope_prefixes_and_restores(capsys):
 	assert '[INFO] [pinche] back' in out
 	assert '[INFO] after' in out
 	assert logger.current_site() == ''
-
 
 def test_site_scope_propagates_into_thread(capsys):
 	async def run():

@@ -501,39 +501,10 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 		return False
 
 
-def format_check_in_notification(detail: dict) -> str:
-	"""格式化签到通知消息"""
-	lines = [
-		f'[CHECK-IN] {detail["name"]}',
-		'  ━━━━━━━━━━━━━━━━━━━━',
-		'  签到前',
-		f'     余额: ${detail["before_quota"]:.2f}  |  累计消耗: ${detail["before_used"]:.2f}',
-		'  签到后',
-		f'     余额: ${detail["after_quota"]:.2f}  |  累计消耗: ${detail["after_used"]:.2f}',
-	]
-
-	has_reward = detail['check_in_reward'] != 0
-	has_usage = detail['usage_increase'] != 0
-
-	if has_reward or has_usage:
-		lines.append('  ━━━━━━━━━━━━━━━━━━━━')
-
-		if not has_reward and has_usage:
-			lines.append('  今日已签到（期间有使用）')
-
-		if has_reward:
-			lines.append(f'  签到获得: +${detail["check_in_reward"]:.2f}')
-
-		if has_usage:
-			lines.append(f'  期间消耗: ${detail["usage_increase"]:.2f}')
-
-		if detail['balance_change'] != 0:
-			change_symbol = '+' if detail['balance_change'] > 0 else ''
-			lines.append(f'  余额变化: {change_symbol}${detail["balance_change"]:.2f}')
-	else:
-		lines.extend(['  ━━━━━━━━━━━━━━━━━━━━', '  今日已签到，无变化'])
-
-	return '\n'.join(lines)
+def format_site_report(site: str, ok_count: int, total: int, account_lines: list[str]) -> str:
+	"""站点批次报告：一行标题 + 每个账号一行，推送与日志汇总共用同一套格式。"""
+	header = f'站点：{site} 本批 {ok_count}/{total} 成功'
+	return '\n'.join([header, *(f'  {line}' for line in account_lines)])
 
 
 def group_accounts_by_provider(
@@ -564,13 +535,16 @@ def format_account_summary(
 	before: dict | None,
 	after: dict | None,
 	auth_method: str = '',
+	include_site: bool = True,
 ) -> str:
 	"""单账号结果行：站点 / 账号 / 签到前后额度，一行即可看出这轮结果。
 
 	示例：``站点：pinche 账号：哈哈哈 签到前额度：$1.23 签到后额度：$1.73
 	累计消耗额度：$4.56 本次签到额度：+$0.50``
 	"""
-	parts = [f'站点：{site}', f'账号：{account_name}']
+	parts = [f'账号：{account_name}']
+	if include_site:
+		parts.insert(0, f'站点：{site}')
 	before_ok = bool(before and before.get('success'))
 	after_ok = bool(after and after.get('success'))
 	if not after_ok:
@@ -1273,11 +1247,9 @@ async def main():
 
 	success_count = 0
 	total_count = len(accounts)
-	notification_content = []
 	current_balances = {}
-	account_check_in_details = {}
+	site_reports: list[dict] = []
 	need_notify = False
-	balance_changed = False
 
 	account_groups = group_accounts_by_provider(accounts)
 	info(
@@ -1291,6 +1263,7 @@ async def main():
 		with site_scope(site):
 			step(f'===== 站点 {site}（{domain}）本批 {len(group)} 个账号 =====')
 			site_success = 0
+			site_lines: list[str] = []
 			for i, account in group:
 				account_key = f'account_{i + 1}'
 				account_name = account.get_display_name(i)
@@ -1299,73 +1272,43 @@ async def main():
 					if account_ok:
 						success_count += 1
 						site_success += 1
-
-					should_notify_this_account = False
-
 					if not account_ok:
-						should_notify_this_account = True
 						need_notify = True
 						info(f'{account_name} failed, will send notification', tag='NOTIFY')
 
 					if user_info_after and user_info_after.get('success'):
-						current_quota = user_info_after['quota']
-						current_used = user_info_after['used_quota']
-						current_balances[account_key] = {'quota': current_quota, 'used': current_used}
-
-						if user_info_before and user_info_before.get('success'):
-							before_quota = user_info_before['quota']
-							before_used = user_info_before['used_quota']
-							after_quota = user_info_after['quota']
-							after_used = user_info_after['used_quota']
-
-							total_before = before_quota + before_used
-							total_after = after_quota + after_used
-
-							check_in_reward = total_after - total_before
-							usage_increase = after_used - before_used
-							balance_change = after_quota - before_quota
-
-							account_check_in_details[account_key] = {
-								'name': account_name,
-								'before_quota': before_quota,
-								'before_used': before_used,
-								'after_quota': after_quota,
-								'after_used': after_used,
-								'check_in_reward': check_in_reward,
-								'usage_increase': usage_increase,
-								'balance_change': balance_change,
-								'success': account_ok,
-							}
+						current_balances[account_key] = {
+							'quota': user_info_after['quota'],
+							'used': user_info_after['used_quota'],
+						}
 
 					# 每个账号固定输出一行结果，方便按站点/账号 grep
-					account_summary = format_account_summary(
+					account_line = format_account_summary(
 						site,
 						account_name,
 						account_ok,
 						user_info_before,
 						user_info_after,
 						account.resolve_auth_method() or '',
+						include_site=False,
 					)
+					site_lines.append(account_line)
+					log_line = f'站点：{site} {account_line}'
 					if account_ok:
-						success(account_summary)
+						success(log_line)
 					else:
-						error(account_summary)
-
-					if should_notify_this_account:
-						status = '[SUCCESS]' if account_ok else '[FAIL]'
-						account_result = f'{status} {account_name}'
-						if user_info_after and user_info_after.get('success'):
-							account_result += f'\n{user_info_after["display"]}'
-						elif user_info_after:
-							account_result += f'\n{user_info_after.get("error", "Unknown error")}'
-						notification_content.append(account_result)
+						error(log_line)
 
 				except Exception as e:
 					error(f'{account_name} processing exception: {e}')
-					error(format_account_summary(site, account_name, False, None, None))
+					exception_line = f'账号：{account_name} 结果：失败（处理异常：{str(e)[:60]}）'
+					site_lines.append(exception_line)
+					error(f'站点：{site} {exception_line}')
 					need_notify = True
-					notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
 
+			site_reports.append(
+				{'site': site, 'ok': site_success, 'total': len(group), 'lines': site_lines}
+			)
 			info(f'站点 {site} 本批完成：{site_success}/{len(group)} 成功', tag='GROUP')
 	info(f'本轮汇总：{success_count}/{total_count} 成功', tag='STATS')
 
@@ -1373,46 +1316,36 @@ async def main():
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	if current_balance_hash:
 		if last_balance_hash is None:
-			balance_changed = True
 			need_notify = True
 			info('First run detected, will send notification with current balances', tag='NOTIFY')
 		elif current_balance_hash != last_balance_hash:
-			balance_changed = True
 			need_notify = True
 			info('Balance changes detected, will send notification', tag='NOTIFY')
 		else:
 			info('No balance changes detected')
 
-	if balance_changed:
-		for i, account in enumerate(accounts):
-			account_key = f'account_{i + 1}'
-			if account_key in account_check_in_details:
-				detail = account_check_in_details[account_key]
-				account_name = detail['name']
-				account_result = format_check_in_notification(detail)
-				if not any(account_name in item for item in notification_content):
-					notification_content.append(account_result)
-
 	if current_balance_hash:
 		save_balance_hash(current_balance_hash)
 
+	# 推送与日志汇总使用同一套「站点 → 账号」格式
+	notification_content = [
+		format_site_report(report['site'], report['ok'], report['total'], report['lines'])
+		for report in site_reports
+	]
+
 	if need_notify and notification_content:
-		summary = [
-			'[STATS] Check-in result statistics:',
-			f'[SUCCESS] Success: {success_count}/{total_count}',
-			f'[FAIL] Failed: {total_count - success_count}/{total_count}',
-		]
+		summary = [f'[STATS] 本轮汇总：{success_count}/{total_count} 成功，{total_count - success_count}/{total_count} 失败']
 
 		if success_count == total_count:
-			summary.append('[SUCCESS] All accounts check-in successful!')
+			summary.append('[SUCCESS] 全部账号签到成功')
 		elif success_count > 0:
-			summary.append('[WARN] Some accounts check-in successful')
+			summary.append('[WARN] 部分账号签到失败，详见上方失败行')
 		else:
-			summary.append('[ERROR] All accounts check-in failed')
+			summary.append('[ERROR] 全部账号签到失败')
 
 		time_info = f'[TIME] Execution time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}'
 
-		notify_content = '\n\n'.join([time_info, '\n'.join(notification_content), '\n'.join(summary)])
+		notify_content = '\n\n'.join([time_info, '\n\n'.join(notification_content), '\n'.join(summary)])
 		screenshot_paths = take_pending_screenshots() if is_debug_enabled() else []
 		if screenshot_paths:
 			github_run_id = os.getenv('GITHUB_RUN_ID', '').strip()

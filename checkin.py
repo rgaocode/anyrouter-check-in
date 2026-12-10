@@ -573,7 +573,8 @@ def format_account_summary(
 	before_ok = bool(before and before.get('success'))
 	after_ok = bool(after and after.get('success'))
 	if not after_ok:
-		parts.append('结果：失败（未取到账号额度，请检查令牌/网络）')
+		reason = str(after.get('error', '')).strip() if isinstance(after, dict) else ''
+		parts.append(f'结果：失败（{reason[:80]}）' if reason else '结果：失败（未取到账号额度，请检查令牌/网络）')
 		return ' '.join(parts)
 
 	after_quota = after['quota']

@@ -62,7 +62,14 @@ def test_format_account_summary_failure_without_quota():
 	line = format_account_summary('pinche', '大爆炸', False, None, {'success': False, 'error': 'HTTP 401'})
 
 	assert line.startswith('站点：pinche 账号：大爆炸 结果：失败')
+	assert 'HTTP 401' in line
 	assert '签到后额度' not in line
+
+
+def test_format_account_summary_failure_without_reason():
+	line = format_account_summary('pinche', '大爆炸', False, None, None)
+
+	assert line.endswith('结果：失败（未取到账号额度，请检查令牌/网络）')
 
 
 def test_format_account_summary_failure_with_quota():

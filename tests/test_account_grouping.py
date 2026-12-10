@@ -80,6 +80,11 @@ def test_format_account_summary_failure_with_quota():
 	assert '今日已签到' not in line
 
 
+def test_format_account_summary_mentions_auth_method_without_quota():
+	line = format_account_summary('pinche', '哈哈哈', False, None, None, 'refresh')
+
+	assert line.endswith('结果：失败（未取到账号额度，认证方式 refresh，请检查凭据/网络）')
+
 def test_site_scope_prefixes_and_restores(capsys):
 	logger.info('before')
 	with logger.site_scope('pinche'):

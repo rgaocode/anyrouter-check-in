@@ -563,6 +563,7 @@ def format_account_summary(
 	account_ok: bool,
 	before: dict | None,
 	after: dict | None,
+	auth_method: str = '',
 ) -> str:
 	"""单账号结果行：站点 / 账号 / 签到前后额度，一行即可看出这轮结果。
 
@@ -574,7 +575,12 @@ def format_account_summary(
 	after_ok = bool(after and after.get('success'))
 	if not after_ok:
 		reason = str(after.get('error', '')).strip() if isinstance(after, dict) else ''
-		parts.append(f'结果：失败（{reason[:80]}）' if reason else '结果：失败（未取到账号额度，请检查令牌/网络）')
+		if reason:
+			parts.append(f'结果：失败（{reason[:80]}）')
+		elif auth_method:
+			parts.append(f'结果：失败（未取到账号额度，认证方式 {auth_method}，请检查凭据/网络）')
+		else:
+			parts.append('结果：失败（未取到账号额度，请检查令牌/网络）')
 		return ' '.join(parts)
 
 	after_quota = after['quota']
@@ -1338,6 +1344,7 @@ async def main():
 						account_ok,
 						user_info_before,
 						user_info_after,
+						account.resolve_auth_method() or '',
 					)
 					if account_ok:
 						success(account_summary)

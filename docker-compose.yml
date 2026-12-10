@@ -28,9 +28,6 @@ services:
       CHECKIN_HEADLESS: "true"
       # info（默认）/ warn：warn 时只保留告警与失败，减少常驻续期日志
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      # 令牌保活间隔（分钟）：保持 15 分钟可让令牌持续活跃，避免闲置失效。
-      # 每次刷新站点都会下发新 cookie，上一代会留作兜底（见 checkin.py 双值回退）。
-      CHECKIN_KEEPALIVE_MINUTES: ${CHECKIN_KEEPALIVE_MINUTES:-15}
       CHECKIN_SCREENSHOT_DIR: /app/checkin_screenshots
     volumes:
       # 持久化余额 hash、截图等（账密登录不复用浏览器会话，无需 profile 卷）

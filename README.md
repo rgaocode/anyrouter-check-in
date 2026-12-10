@@ -327,11 +327,12 @@
 
 **执行方式**：
 
-- 每轮先 `POST {domain}{refresh_path}`（带 `Cookie: <refresh_cookie_name>=<值>`）换取 access token，再走 token 流程签到；
-- 站点若轮换 refresh cookie，新值会写入 `CHECKIN_REFRESH_STATE_FILE`（Docker 部署放在数据卷里），下一轮优先复用，并记录**代次**与**最后成功时间**；
-- **旧值有兜底**：实测同一旧值连续刷新多次仍返回 200（站点不下发即作废），因此会保留「上一代值」，当前值失效时自动回退，避免新值丢失导致整条链失效；
-- **故障分级**：网络超时/5xx 只标记「刷新未确认」，保留现值等下一轮；401/403 才回退下一个来源，全部无效才判失效；
-- 失效后同一个值只报一次 `[REFRESH]` 告警，并按 `CHECKIN_INVALID_RETRY_HOURS`（默认 1 小时）降频探测，不再每轮空打接口；
+- 每轮先 `POST {domain}{refresh_path}`（带 `Cookie: <refresh_cookie_name>=<值>` 与 `Origin`/`Referer`）换取 access token，再走 token 流程签到；
+- 站点若轮换 refresh cookie，新值会写入 `CHECKIN_REFRESH_STATE_FILE`（Docker 部署放在数据卷里），并记录**代次**与**最后成功时间**；
+- **旧值有兜底**：实测同一旧值可连续复用，因此保留「上一代值」，当前值失效时自动回退；
+- **故障分级**：网络超时/5xx 只标记「刷新未确认」，保留现值等下一轮；401/403 才回退下一个来源，全部无效才判失效；来源校验失败（`AUTH_ORIGIN_FORBIDDEN`）单独识别，不误报为令牌失效；
+- 失效后同一个值只报一次 `[REFRESH]` 告警；
+- **注意**：refresh token 依赖站点会话，站点重启/部署会清空会话导致全部失效。长期稳定请优先用 `type: "token"`（站点后台生成的访问令牌），它不依赖会话、不会闲置失效，也不需要定时保活；
 - `refresh_path` / `refresh_cookie_name` 可按站点自定义，默认值就是上面示例。
 
 ## 自定义 Provider 配置（可选）

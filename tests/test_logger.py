@@ -71,9 +71,9 @@ def test_multiline_message_prefixes_first_line_only(capsys):
 
 
 def test_custom_tag_is_preserved(capsys):
-	logger.info('账号 A 已续期', tag='KEEPALIVE')
+	logger.info('账号 A 已签到', tag='ACCOUNT')
 
-	assert '[KEEPALIVE] 账号 A 已续期' in capsys.readouterr().out
+	assert '[ACCOUNT] 账号 A 已签到' in capsys.readouterr().out
 
 
 def test_debug_mode_enables_debug_level(monkeypatch):

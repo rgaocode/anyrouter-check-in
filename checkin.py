@@ -1336,93 +1336,6 @@ async def main():
 
 
 
-def _should_probe_invalid(account_key: str) -> bool:
-	"""已确认失效的账号降频：默认每 1 小时才重试一次，避免高频空打 401。
-
-	可用 CHECKIN_INVALID_RETRY_HOURS 调整（0 表示不降频，每轮都试）。
-	"""
-	try:
-		interval_hours = float(os.getenv('CHECKIN_INVALID_RETRY_HOURS', '1'))
-	except ValueError:
-		interval_hours = 1.0
-	if interval_hours <= 0:
-		return False
-
-	entry = _state_entry(_load_refresh_state(), account_key)
-	if not entry.get('invalid_reported'):
-		return False
-	# 只有同一代仍被判失效才算「已知失效」；用户更新配置后 generation 会随之变化
-	if int(entry.get('invalid_generation') or 0) != int(entry.get('generation') or 0):
-		return False
-
-	invalid_at = entry.get('invalid_at')
-	if not isinstance(invalid_at, (int, float)):
-		return False
-	if _now() - invalid_at >= interval_hours * 3600:
-		# 到了探测时间：清掉标记，让本轮真正试一次
-		state = _load_refresh_state()
-		entry = _state_entry(state, account_key)
-		entry.pop('invalid_reported', None)
-		state[account_key] = entry
-		_save_refresh_state(state)
-		return False
-	return True
-
-async def keepalive_refresh() -> int:
-	"""只给 refresh 类账号续期 access token（保活），不执行签到。
-
-	站点若对 refresh token 做轮换/闲置回收，长时间不刷新就会失效；
-	由容器按 CHECKIN_KEEPALIVE_MINUTES 周期跑这个模式，让令牌链路一直活着。
-	"""
-	app_config = AppConfig.load_from_env()
-	accounts = load_accounts_config()
-	if not accounts:
-		error('Unable to load account configuration')
-		return 1
-
-	refreshed = 0
-	failed = 0
-	skipped = 0
-	failed_names: list[str] = []
-	for index, account in enumerate(accounts):
-		account_name = account.get_display_name(index)
-		if account.resolve_auth_method() != 'refresh':
-			continue
-		provider_config = app_config.get_provider(account.provider)
-		if not provider_config:
-			error(f'{account_name}: Provider "{account.provider}" not found in configuration')
-			failed += 1
-			failed_names.append(account_name)
-			continue
-		account_key = build_account_key(account.provider, account_name)
-		# 已确认失效的账号降频：避免每轮都去打一个注定 401 的接口
-		if _should_probe_invalid(account_key):
-			skipped += 1
-			continue
-		access_token = await asyncio.to_thread(
-			_refresh_access_token, account_key, provider_config, account.refresh_token
-		)
-		if access_token:
-			refreshed += 1
-			debug(f'{account_name}: access token 已续期', tag='KEEPALIVE')
-		else:
-			failed += 1
-			failed_names.append(account_name)
-			warn(f'{account_name}: 续期失败，请更新 refresh_token', tag='KEEPALIVE')
-
-	if refreshed == 0 and failed == 0 and skipped == 0:
-		debug('没有 refresh 类账号，跳过', tag='KEEPALIVE')
-	elif failed:
-		# 逐账号告警已发过，这里只留一行汇总，不再重复刷 error
-		warn(f'续期失败 {failed} 个（{", ".join(failed_names)}），请更新 refresh_token', tag='KEEPALIVE')
-	elif skipped:
-		debug(f'续期完成：{refreshed} 个，跳过 {skipped} 个（已失效待更新）', tag='KEEPALIVE')
-	else:
-		info(f'续期完成：{refreshed} 个账号，失败 0 个', tag='KEEPALIVE')
-
-	return 0 if failed == 0 and skipped == 0 else 1
-
-
 def acquire_run_lock():
 	"""同一时间只让一个进程刷新/签到，避免 refresh token 并发轮换互相顶掉。"""
 	lock_path = os.getenv('CHECKIN_LOCK_FILE', '').strip()
@@ -1453,13 +1366,10 @@ def acquire_run_lock():
 
 
 def run_main():
-	"""运行主函数的包装函数。支持 `refresh-only` 参数：只续期令牌，不签到。"""
-	mode = sys.argv[1].strip().lower() if len(sys.argv) > 1 else 'full'
+	"""运行主函数：获取运行锁后执行一轮签到。"""
 	lock = None
 	try:
 		lock = acquire_run_lock()
-		if mode in ('refresh-only', 'keepalive'):
-			sys.exit(asyncio.run(keepalive_refresh()))
 		asyncio.run(main())
 	except KeyboardInterrupt:
 		warn('Program interrupted by user')

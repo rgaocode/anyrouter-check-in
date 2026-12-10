@@ -469,43 +469,6 @@ def test_refresh_falls_back_to_config_token_when_state_is_stale(monkeypatch, tmp
 	state = json.loads(state_file.read_text(encoding='utf-8'))
 	assert state['newsite:续期号']['refresh_token'] == 'rotated-2'
 
-async def test_keepalive_refreshes_only_refresh_accounts(monkeypatch):
-	refreshed = []
-
-	def fake_refresh(account_key, provider_config, refresh_token):
-		refreshed.append(account_key)
-		return 'jwt-value'
-
-	monkeypatch.setattr(checkin, '_refresh_access_token', fake_refresh)
-	monkeypatch.setenv(
-		'ANYROUTER_ACCOUNTS',
-		json.dumps(
-			[
-				{'name': '令牌号', 'provider': 'newsite', 'type': 'token', 'token': 'x', 'api_user': '1'},
-				{'name': '续期号', 'provider': 'newsite', 'type': 'refresh', 'refresh_token': 'y', 'api_user': '2'},
-			]
-		),
-	)
-	monkeypatch.setenv('PROVIDERS', json.dumps({'newsite': {'domain': 'https://newsite.example.com'}}))
-
-	code = await checkin.keepalive_refresh()
-
-	assert code == 0
-	assert refreshed == ['newsite:续期号']
-
-
-async def test_keepalive_returns_error_when_refresh_fails(monkeypatch):
-	monkeypatch.setattr(checkin, '_refresh_access_token', lambda *args, **kwargs: None)
-	monkeypatch.setenv(
-		'ANYROUTER_ACCOUNTS',
-		json.dumps(
-			[{'name': '续期号', 'provider': 'newsite', 'type': 'refresh', 'refresh_token': 'y', 'api_user': '2'}]
-		),
-	)
-	monkeypatch.setenv('PROVIDERS', json.dumps({'newsite': {'domain': 'https://newsite.example.com'}}))
-
-	assert await checkin.keepalive_refresh() == 1
-
 
 def test_acquire_run_lock_is_noop_without_lock_file(monkeypatch):
 	monkeypatch.delenv('CHECKIN_LOCK_FILE', raising=False)

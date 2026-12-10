@@ -13,7 +13,7 @@ sys.path.insert(0, str(project_root))
 import checkin
 from utils.config import ProviderConfig
 
-_ENV_KEYS = ('ANYROUTER_ACCOUNTS', 'PROVIDERS', 'CHECKIN_REFRESH_STATE_FILE', 'CHECKIN_INVALID_RETRY_HOURS')
+_ENV_KEYS = ('ANYROUTER_ACCOUNTS', 'PROVIDERS', 'CHECKIN_REFRESH_STATE_FILE')
 _ENV_SNAPSHOT = {key: os.environ.get(key) for key in _ENV_KEYS}
 for _key, _value in _ENV_SNAPSHOT.items():
 	if _value is None:
@@ -79,7 +79,6 @@ def _state_file(tmp_path, monkeypatch, content=None):
 	if content is not None:
 		path.write_text(json.dumps(content), encoding='utf-8')
 	monkeypatch.setenv('CHECKIN_REFRESH_STATE_FILE', str(path))
-	monkeypatch.delenv('CHECKIN_INVALID_RETRY_HOURS', raising=False)
 	return path
 
 
@@ -190,76 +189,6 @@ def test_save_refresh_state_is_atomic(tmp_path, monkeypatch):
 	assert not (tmp_path / 'refresh.json.tmp').exists()
 
 
-def test_should_probe_invalid_throttles_known_dead_account(tmp_path, monkeypatch):
-	now = 1_800_000_000.0
-	state_file = _state_file(
-		tmp_path,
-		monkeypatch,
-		{'newsite:a': {'refresh_token': 'g', 'generation': 5, 'invalid_reported': True, 'invalid_generation': 5, 'invalid_at': now}},
-	)
-	monkeypatch.setattr(checkin, '_now', lambda: now + 60)
-
-	assert checkin._should_probe_invalid('newsite:a') is True
-	# 降频期间不改写 state
-	assert _read(state_file)['newsite:a']['invalid_reported'] is True
-
-
-def test_should_probe_invalid_allows_retry_after_interval(tmp_path, monkeypatch):
-	now = 1_800_000_000.0
-	state_file = _state_file(
-		tmp_path,
-		monkeypatch,
-		{'newsite:a': {'refresh_token': 'g', 'generation': 5, 'invalid_reported': True, 'invalid_generation': 5, 'invalid_at': now}},
-	)
-	monkeypatch.setattr(checkin, '_now', lambda: now + 3601)
-	monkeypatch.setenv('CHECKIN_INVALID_RETRY_HOURS', '1')
-
-	assert checkin._should_probe_invalid('newsite:a') is False
-	# 到点后清掉标记，让本轮真正探测一次
-	assert 'invalid_reported' not in _read(state_file)['newsite:a']
-
-
-def test_should_probe_invalid_respects_zero_interval(tmp_path, monkeypatch):
-	now = 1_800_000_000.0
-	_state_file(
-		tmp_path,
-		monkeypatch,
-		{'newsite:a': {'generation': 1, 'invalid_reported': True, 'invalid_generation': 1, 'invalid_at': now}},
-	)
-	monkeypatch.setattr(checkin, '_now', lambda: now)
-	monkeypatch.setenv('CHECKIN_INVALID_RETRY_HOURS', '0')
-
-	assert checkin._should_probe_invalid('newsite:a') is False
-
-
-def test_should_probe_invalid_ignores_healthy_account(tmp_path, monkeypatch):
-	_state_file(tmp_path, monkeypatch, {'newsite:a': {'refresh_token': 'g', 'generation': 1}})
-
-	assert checkin._should_probe_invalid('newsite:a') is False
-
-
-async def test_keepalive_skips_known_dead_account(tmp_path, monkeypatch):
-	now = 1_800_000_000.0
-	_state_file(
-		tmp_path,
-		monkeypatch,
-		{'newsite:dead': {'generation': 2, 'invalid_reported': True, 'invalid_generation': 2, 'invalid_at': now}},
-	)
-	monkeypatch.setattr(checkin, '_now', lambda: now + 60)
-	monkeypatch.setenv(
-		'ANYROUTER_ACCOUNTS',
-		json.dumps([{'name': 'dead', 'provider': 'newsite', 'type': 'refresh', 'refresh_token': 'y', 'api_user': '2'}]),
-	)
-	monkeypatch.setenv('PROVIDERS', json.dumps({'newsite': {'domain': 'https://newsite.example.com'}}))
-
-	called = []
-	monkeypatch.setattr(checkin, '_refresh_access_token', lambda *a, **k: called.append(a) or 'jwt')
-
-	# 降频跳过：不发起请求，但返回非 0 表明仍需人工处理
-	assert await checkin.keepalive_refresh() == 1
-	assert called == []
-
-
 def test_timeout_then_401_clears_unconfirmed_marker(tmp_path, monkeypatch):
 	"""超时标记「未确认」后，下一轮确认 401 应清掉该标记，避免每轮重复提示。"""
 	state_file = _state_file(tmp_path, monkeypatch)
@@ -274,19 +203,6 @@ def test_timeout_then_401_clears_unconfirmed_marker(tmp_path, monkeypatch):
 	assert 'unconfirmed_since' not in entry
 	assert 'unconfirmed_reason' not in entry
 	assert entry['invalid_reported'] is True
-
-
-def test_known_invalid_without_generation_field_is_still_throttled(tmp_path, monkeypatch):
-	"""旧 state 没有 generation 字段时，仍应识别为「同一代已失效」并降频。"""
-	now = 1_800_000_000.0
-	_state_file(
-		tmp_path,
-		monkeypatch,
-		{'newsite:a': {'refresh_token': 'g', 'invalid_reported': True, 'invalid_generation': 0, 'invalid_at': now}},
-	)
-	monkeypatch.setattr(checkin, '_now', lambda: now + 60)
-
-	assert checkin._should_probe_invalid('newsite:a') is True
 
 
 def test_rotation_keeps_previous_generation_as_fallback(tmp_path, monkeypatch):

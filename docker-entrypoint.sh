@@ -11,7 +11,6 @@ set -euo pipefail
 
 # ── 配置 ──────────────────────────────────────────────────────────────
 INTERVAL_HOURS="${CHECKIN_INTERVAL:-6}"
-KEEPALIVE_MINUTES="${CHECKIN_KEEPALIVE_MINUTES:-0}"
 DATA_DIR="/app/checkin_data"
 # 需要跨容器重启保留的状态文件（会链接到持久化卷）
 PERSIST_FILES=("balance_hash.txt" "cookies_state.json" "refresh_state.json")
@@ -87,17 +86,6 @@ main_loop() {
     done
 }
 
-# ── 令牌保活循环 ──────────────────────────────────────────────────────
-# refresh token 会轮换 / 闲置失效，单独按短周期续期，与签到间隔解耦
-keepalive_loop() {
-    local sleep_seconds=$((KEEPALIVE_MINUTES * 60))
-    log_info "Token keep-alive enabled: every ${KEEPALIVE_MINUTES}min (refresh-only mode)"
-    while true; do
-        python checkin.py refresh-only || log_warn "keep-alive round failed"
-        sleep "$sleep_seconds"
-    done
-}
-
 # ── 入口 ──────────────────────────────────────────────────────────────
 check_env || exit $?
 
@@ -108,9 +96,5 @@ if [ "${1:-}" = "once" ]; then
 fi
 
 init_data_dir
-
-if [ "${KEEPALIVE_MINUTES}" -gt 0 ]; then
-    keepalive_loop &
-fi
 
 main_loop
